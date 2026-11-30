@@ -43,6 +43,7 @@ mod omarchy;
 mod palette;
 mod settings;
 mod sql;
+mod sql_tabs;
 mod ssh;
 mod structure;
 mod theme;

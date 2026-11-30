@@ -118,6 +118,8 @@ impl TuskApp {
     pub(super) fn close_all_tabs(&mut self, cx: &mut Context<Self>) {
         self.split = None;
         self.tabs.clear();
+        // Closed on purpose: no SQL tabs to reopen for this connection.
+        self.save_sql_tabs(cx);
         self.active_tab = None;
         self.nav_back.clear();
         self.nav_fwd.clear();
