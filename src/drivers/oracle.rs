@@ -36,7 +36,15 @@ impl Session {
     async fn open(cfg: &Config) -> DbResult<Connection> {
         let c = Connection::connect_with_config(cfg.clone())
             .await
-            .map_err(err)?;
+            .map_err(|e| match e {
+                oracle_rs::Error::ConnectionRedirected { address } => format!(
+                    "The Oracle listener redirected the connection to {address} \
+                     (a RAC/SCAN listener handing off to a node). Tusk doesn't \
+                     follow redirects through an SSH tunnel, which would bypass \
+                     it: point the tunnel at that node's listener instead."
+                ),
+                e => err(e),
+            })?;
         // Dates / timestamps as ISO text both ways.
         for (k, v) in [
             ("NLS_DATE_FORMAT", "YYYY-MM-DD HH24:MI:SS"),
@@ -81,6 +89,9 @@ pub async fn connect(
     };
     let user = conn.user.clone();
     let ssl = conn.ssl;
+    // A RAC/SCAN redirect names a node address; following it would leave
+    // the SSH tunnel (`host`/`port` are its local end).
+    let tunneled = conn.ssh.is_some();
     let (c, user) = db::run_db(async move {
         let mut cfg = match service.strip_prefix("SID:") {
             Some(sid) => Config::with_sid(host, port, sid.trim(), user.clone(), password),
@@ -89,6 +100,7 @@ pub async fn connect(
         if ssl == SslMode::Require {
             cfg = cfg.with_tls().map_err(err)?;
         }
+        cfg = cfg.follow_redirects(!tunneled);
         let c = Session::open(&cfg).await?;
         Ok((
             Session {

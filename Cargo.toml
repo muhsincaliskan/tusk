@@ -51,6 +51,9 @@ gpui-base = { path = "vendor/gpui-base" }
 # Don't swap a closing window's content view back to its original class under
 # AppKit's KVO; it aborted on macOS 14 (see vendor/accesskit_macos, "Tusk patch").
 accesskit_macos = { path = "vendor/accesskit_macos" }
+# Follow the TNS REDIRECT of Oracle RAC/SCAN listeners instead of failing
+# with "redirect not implemented" (#45; see vendor/oracle-rs, "Tusk patch").
+oracle-rs = { path = "vendor/oracle-rs" }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 keyring = { version = "3", features = ["apple-native"] }
