@@ -1475,10 +1475,7 @@ impl TableDelegate for GridDelegate {
                             .max_w(px(380.))
                             .child(div().font_weight(FontWeight::MEDIUM).child(name))
                             .children(rows.into_iter().map(|(k, v)| {
-                                h_flex()
-                                    .gap_2()
-                                    .child(div().opacity(0.7).child(k))
-                                    .child(v)
+                                h_flex().gap_2().child(div().opacity(0.7).child(k)).child(v)
                             }))
                             .when_some(comment, |this, c| {
                                 this.child(
