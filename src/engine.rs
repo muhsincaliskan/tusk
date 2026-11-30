@@ -622,7 +622,9 @@ pub struct ParsedUrl {
     pub user: Option<String>,
     pub password: Option<String>,
     pub database: Option<String>,
-    /// File path (sqlite:///path) or the whole URL (libsql://…).
+    /// File path (sqlite:///path), the whole URL (libsql://…), or a MongoDB
+    /// URL without credentials (kept whole so the driver sees every host and
+    /// option).
     pub path: Option<String>,
 }
 
@@ -693,6 +695,14 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
     let (hostport, db) = hostpath
         .split_once('/')
         .map_or((hostpath, None), |(h, d)| (h, Some(d)));
+    if engine == Engine::MongoDb {
+        out.path = Some(mongo_url_without_credentials(url));
+        if hostport.contains(',') {
+            out.host = Some(hostport.to_string());
+            out.database = db.map(decode).filter(|d| !d.is_empty());
+            return Some(out);
+        }
+    }
     let (host, port) = match hostport.rsplit_once(':') {
         Some((h, p)) if p.chars().all(|c| c.is_ascii_digit()) && !p.is_empty() => {
             (h, p.parse().ok())
@@ -703,6 +713,18 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
     out.port = port;
     out.database = db.map(decode).filter(|d| !d.is_empty());
     Some(out)
+}
+
+/// `mongodb://user:pass@hosts/db?opts` as `mongodb://hosts/db?opts`.
+fn mongo_url_without_credentials(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    match rest[..authority_end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
 }
 
 #[cfg(test)]
@@ -744,6 +766,39 @@ mod tests {
         assert_eq!(s.path.as_deref(), Some("/tmp/a.db"));
         assert!(super::parse_url("nope").is_none());
         assert_eq!(super::parse_url("redis://localhost").unwrap().port, None);
+    }
+
+    #[test]
+    fn mongo_urls_keep_hosts_and_options_in_path() {
+        let u = super::parse_url(
+            "mongodb://u:p%40ss@h1:27017,h2:27018/app?replicaSet=rs0&authSource=admin",
+        )
+        .unwrap();
+        assert_eq!(u.engine, Engine::MongoDb);
+        assert_eq!(u.host.as_deref(), Some("h1:27017,h2:27018"));
+        assert_eq!(u.port, None);
+        assert_eq!(u.user.as_deref(), Some("u"));
+        assert_eq!(u.password.as_deref(), Some("p@ss"));
+        assert_eq!(u.database.as_deref(), Some("app"));
+        assert_eq!(
+            u.path.as_deref(),
+            Some("mongodb://h1:27017,h2:27018/app?replicaSet=rs0&authSource=admin")
+        );
+
+        let s =
+            super::parse_url("mongodb+srv://u:p@cluster0.x.mongodb.net/?retryWrites=true").unwrap();
+        assert_eq!(s.host.as_deref(), Some("cluster0.x.mongodb.net"));
+        assert_eq!(s.port, None);
+        assert_eq!(
+            s.path.as_deref(),
+            Some("mongodb+srv://cluster0.x.mongodb.net/?retryWrites=true")
+        );
+
+        let single = super::parse_url("mongodb://localhost:27018").unwrap();
+        assert_eq!(single.host.as_deref(), Some("localhost"));
+        assert_eq!(single.port, Some(27018));
+        assert_eq!(single.path.as_deref(), Some("mongodb://localhost:27018"));
+        assert_eq!(single.user, None);
     }
 
     #[test]
