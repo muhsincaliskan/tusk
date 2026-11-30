@@ -50,6 +50,16 @@ pub fn seeds(hosts: &str, default_port: u16) -> DbResult<Vec<(String, u16)>> {
     Ok(seeds)
 }
 
+fn addresses(hosts: &str, default_port: u16) -> DbResult<Vec<ServerAddress>> {
+    Ok(seeds(hosts, default_port)?
+        .into_iter()
+        .map(|(host, port)| ServerAddress::Tcp {
+            host,
+            port: Some(port),
+        })
+        .collect())
+}
+
 fn seed(entry: &str, default_port: u16) -> DbResult<(String, u16)> {
     let (host, port) = match entry.strip_prefix('[') {
         Some(v6) => {
@@ -82,7 +92,10 @@ fn apply_form_credentials(opts: &mut ClientOptions, user: String, password: Stri
     let mut c = opts.credential.take().unwrap_or_default();
     c.username = Some(user);
     c.password = Some(password).filter(|p| !p.is_empty());
-    c.source.get_or_insert_with(|| "admin".into());
+    // As in a URL: the database in its path, else admin.
+    let source = opts.default_database.clone();
+    c.source
+        .get_or_insert_with(|| source.unwrap_or_else(|| "admin".into()));
     opts.credential = Some(c);
 }
 
@@ -96,6 +109,7 @@ pub async fn connect(
         .path
         .clone()
         .filter(|p| p.starts_with("mongodb://") || p.starts_with("mongodb+srv://"));
+    let tunneled = conn.ssh.is_some();
     let user = conn.user.clone();
     let db_name = if conn.database.trim().is_empty() {
         "test".to_string()
@@ -104,16 +118,22 @@ pub async fn connect(
     };
     let client = db::run_db(async move {
         let mut opts = match url {
-            Some(u) => ClientOptions::parse(u).await.map_err(err)?,
+            Some(u) => {
+                let srv = u.starts_with("mongodb+srv://");
+                let mut o = ClientOptions::parse(u).await.map_err(err)?;
+                // The URL supplies the options; the hosts come from the form
+                // (editable after import, and the tunnel's local end over SSH).
+                if !srv {
+                    o.hosts = addresses(&host, port)?;
+                }
+                if tunneled || (!srv && o.hosts.len() == 1 && o.repl_set_name.is_none()) {
+                    o.direct_connection.get_or_insert(true);
+                }
+                o
+            }
             None => {
                 let mut o = ClientOptions::default();
-                o.hosts = seeds(&host, port)?
-                    .into_iter()
-                    .map(|(host, port)| ServerAddress::Tcp {
-                        host,
-                        port: Some(port),
-                    })
-                    .collect();
+                o.hosts = addresses(&host, port)?;
                 o.direct_connection = (o.hosts.len() == 1).then_some(true);
                 o
             }
@@ -1556,6 +1576,12 @@ mod tests {
         assert_eq!(c.username.as_deref(), Some("u"));
         assert_eq!(c.password.as_deref(), Some("p"));
         assert_eq!(c.source.as_deref(), Some("admin"));
+
+        // A URL's database is the default auth source.
+        let mut opts = ClientOptions::default();
+        opts.default_database = Some("app".into());
+        super::apply_form_credentials(&mut opts, "u".into(), "p".into());
+        assert_eq!(opts.credential.unwrap().source.as_deref(), Some("app"));
 
         let mut opts = ClientOptions::default();
         let mut c = Credential::default();

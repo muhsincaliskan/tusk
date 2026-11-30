@@ -1212,11 +1212,16 @@ impl ConnDialog {
         if let Some(d) = parsed.database {
             set(&self.form.database, d, window, cx);
         }
-        let file = parsed.path.as_deref().map(|p| {
-            std::path::Path::new(p)
-                .file_name()
-                .map_or_else(|| p.to_string(), |f| f.to_string_lossy().into_owned())
-        });
+        // (A MongoDB URL kept in `path` is no file: name it by host.)
+        let file = parsed
+            .path
+            .as_deref()
+            .filter(|_| parsed.engine != crate::engine::Engine::MongoDb)
+            .map(|p| {
+                std::path::Path::new(p)
+                    .file_name()
+                    .map_or_else(|| p.to_string(), |f| f.to_string_lossy().into_owned())
+            });
         if let Some(p) = parsed.path.clone() {
             set(&self.form.path, p, window, cx);
         }

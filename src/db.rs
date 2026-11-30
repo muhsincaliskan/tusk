@@ -1623,6 +1623,13 @@ fn ssh_target(conn: &SavedConnection) -> DbResult<(String, u16)> {
     if conn.engine != crate::engine::Engine::MongoDb {
         return Ok((conn.host.clone(), conn.port));
     }
+    if conn
+        .path
+        .as_deref()
+        .is_some_and(|p| p.starts_with("mongodb+srv://"))
+    {
+        return Err("SSH tunnel can't be used with a mongodb+srv:// URL".into());
+    }
     let mut seeds = crate::drivers::mongo::seeds(&conn.host, conn.port)?;
     match seeds.pop() {
         Some(seed) if seeds.is_empty() => Ok(seed),
