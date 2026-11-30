@@ -68,6 +68,13 @@ impl QueryOutput {
         }
     }
 
+    pub fn cancelled() -> Self {
+        Self {
+            message: Some("Query cancelled.".to_string()),
+            ..Self::empty_message()
+        }
+    }
+
     fn empty_message() -> Self {
         Self {
             columns: Vec::new(),
@@ -115,6 +122,8 @@ pub struct SqlTab {
     /// Editor pane height (drag the edge above the run bar).
     pub editor_h: f32,
     pub running: bool,
+    /// The run in progress; dropping it (Stop) stops waiting for it.
+    pub run: Option<gpui::Task<()>>,
     /// Language-server document (completions + diagnostics); None when the
     /// server couldn't start.
     pub doc: Option<crate::lsp::SqlDocument>,
@@ -140,6 +149,7 @@ impl SqlTab {
             view_draft: None,
             editor_h: 220.,
             running: false,
+            run: None,
             doc: None,
             subs: Vec::new(),
             file: None,

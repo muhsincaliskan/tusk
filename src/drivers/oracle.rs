@@ -30,6 +30,11 @@ pub struct Oracle {
 struct Session {
     cfg: Config,
     conn: tokio::sync::Mutex<Arc<Connection>>,
+    /// Work [`Session::cancel`] can stop, by id.
+    inflight: std::sync::Mutex<std::collections::HashMap<u64, futures::future::AbortHandle>>,
+    next_id: std::sync::atomic::AtomicU64,
+    /// Set by a cancel: the connection may be mid-reply, open a fresh one.
+    stale: std::sync::atomic::AtomicBool,
 }
 
 impl Session {
@@ -66,15 +71,74 @@ impl Session {
     /// A ready connection (on the tokio runtime).
     async fn get(&self) -> DbResult<Arc<Connection>> {
         let mut c = self.conn.lock().await;
-        if c.is_closed() || c.state().await != oracle_rs::ConnectionState::Ready {
+        let stale = self.stale.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if stale || c.is_closed() || c.state().await != oracle_rs::ConnectionState::Ready {
             *c = Arc::new(Self::open(&self.cfg).await?);
         }
         Ok(c.clone())
+    }
+
+    fn new(cfg: Config, c: Connection) -> Self {
+        Session {
+            cfg,
+            conn: tokio::sync::Mutex::new(Arc::new(c)),
+            inflight: Default::default(),
+            next_id: Default::default(),
+            stale: Default::default(),
+        }
+    }
+
+    /// Run `fut` (database work on this session) so that
+    /// [`Session::cancel`] can stop it.
+    async fn cancellable<T>(
+        &self,
+        fut: impl std::future::Future<Output = DbResult<T>>,
+    ) -> DbResult<T> {
+        use std::sync::atomic::Ordering;
+        let (handle, reg) = futures::future::AbortHandle::new_pair();
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut m) = self.inflight.lock() {
+            m.insert(id, handle);
+        }
+        let r = futures::future::Abortable::new(fut, reg).await;
+        if let Ok(mut m) = self.inflight.lock() {
+            m.remove(&id);
+        }
+        r.unwrap_or_else(|_| Err("Query cancelled.".to_string()))
+    }
+
+    /// Stop the work in flight. Its reply may be half read, so the next
+    /// call opens a new connection; dropping the old one closes its socket,
+    /// which ends the statement on the server too.
+    fn cancel(&self) {
+        let handles: Vec<_> = match self.inflight.lock() {
+            Ok(mut m) => m.drain().map(|(_, h)| h).collect(),
+            Err(_) => Vec::new(),
+        };
+        if !handles.is_empty() {
+            self.stale.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        for h in handles {
+            h.abort();
+        }
     }
 }
 
 fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
+}
+
+/// The error text, dropping the connection unless the server itself
+/// answered with an error: after a decode or I/O failure the rest of the
+/// reply may still sit in the socket, and the next call would misread it
+/// (and hang), so `Session::get` opens a fresh one instead.
+fn fail(conn: &Connection) -> impl FnOnce(oracle_rs::Error) -> String + '_ {
+    move |e| {
+        if !matches!(e, oracle_rs::Error::OracleError { .. }) {
+            conn.mark_closed();
+        }
+        err(e)
+    }
 }
 
 pub async fn connect(
@@ -102,13 +166,7 @@ pub async fn connect(
         }
         cfg = cfg.follow_redirects(!tunneled);
         let c = Session::open(&cfg).await?;
-        Ok((
-            Session {
-                cfg,
-                conn: tokio::sync::Mutex::new(Arc::new(c)),
-            },
-            user,
-        ))
+        Ok((Session::new(cfg, c), user))
     })
     .await?;
     Ok(Db::new(Oracle {
@@ -236,52 +294,58 @@ impl Oracle {
         let sql = super::trim_sql(&sql);
         let label = sql.clone();
         db::run_logged(label, crate::console::Source::Data, async move {
-            let conn = session.get().await?;
-            let limit = limit.max(0) as usize;
-            let p = binds(&params);
-            let r = conn.query(&sql, &p).await.map_err(err)?;
-            let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
-            let kinds: Vec<OracleType> = r.columns.iter().map(|c| c.oracle_type).collect();
-            let mut out = Vec::new();
-            let mut batch = r.rows;
-            loop {
-                let got = batch.len();
-                for row in batch {
-                    if out.len() >= limit {
+            let s = session.clone();
+            s.cancellable(async move {
+                let conn = session.get().await?;
+                let limit = limit.max(0) as usize;
+                let p = binds(&params);
+                let r = conn.query(&sql, &p).await.map_err(fail(&conn))?;
+                let names: Vec<String> = r.columns.iter().map(|c| c.name.clone()).collect();
+                let kinds: Vec<OracleType> = r.columns.iter().map(|c| c.oracle_type).collect();
+                let mut out = Vec::new();
+                let mut batch = r.rows;
+                loop {
+                    let got = batch.len();
+                    for row in batch {
+                        if out.len() >= limit {
+                            break;
+                        }
+                        let mut vals = Vec::with_capacity(kinds.len());
+                        for (v, k) in row.into_values().into_iter().zip(&kinds) {
+                            // LOBs past the inline size come as locators: read them.
+                            let v = match v {
+                                OValue::Lob(oracle_rs::types::LobValue::Locator(loc)) => match k {
+                                    OracleType::Blob => super::hex(
+                                        &conn.read_blob(&loc).await.map_err(fail(&conn))?,
+                                    ),
+                                    _ => Value::String(
+                                        conn.read_clob(&loc).await.map_err(fail(&conn))?,
+                                    ),
+                                },
+                                v => typed(json_of(v), *k),
+                            };
+                            vals.push(v);
+                        }
+                        out.extend(super::objects_from(&names, vec![vals]));
+                    }
+                    // A reply holds one prefetch batch; a full one means there may
+                    // be more, read as the next page of the same query.
+                    if out.len() >= limit || got < BATCH || !is_query(&sql) {
                         break;
                     }
-                    let mut vals = Vec::with_capacity(kinds.len());
-                    for (v, k) in row.into_values().into_iter().zip(&kinds) {
-                        // LOBs past the inline size come as locators: read them.
-                        let v = match v {
-                            OValue::Lob(oracle_rs::types::LobValue::Locator(loc)) => match k {
-                                OracleType::Blob => {
-                                    super::hex(&conn.read_blob(&loc).await.map_err(err)?)
-                                }
-                                _ => Value::String(conn.read_clob(&loc).await.map_err(err)?),
-                            },
-                            v => typed(json_of(v), *k),
-                        };
-                        vals.push(v);
+                    let page = format!(
+                        "SELECT * FROM ({sql}) OFFSET {} ROWS FETCH NEXT {BATCH} ROWS ONLY",
+                        out.len()
+                    );
+                    match conn.query(&page, &p).await {
+                        Ok(next) => batch = next.rows,
+                        // Not wrappable (e.g. duplicate column names): the first rows.
+                        Err(_) => break,
                     }
-                    out.extend(super::objects_from(&names, vec![vals]));
                 }
-                // A reply holds one prefetch batch; a full one means there may
-                // be more, read as the next page of the same query.
-                if out.len() >= limit || got < BATCH || !is_query(&sql) {
-                    break;
-                }
-                let page = format!(
-                    "SELECT * FROM ({sql}) OFFSET {} ROWS FETCH NEXT {BATCH} ROWS ONLY",
-                    out.len()
-                );
-                match conn.query(&page, &p).await {
-                    Ok(next) => batch = next.rows,
-                    // Not wrappable (e.g. duplicate column names): the first rows.
-                    Err(_) => break,
-                }
-            }
-            Ok(out)
+                Ok(out)
+            })
+            .await
         })
         .await
     }
@@ -317,6 +381,17 @@ fn where_sql(filter: &Option<WhereClause>) -> String {
 /// Oracle-maintained schemas hidden from the picker.
 const SYSTEM_USERS: &str =
     "SELECT username FROM all_users WHERE oracle_maintained = 'N' ORDER BY username";
+/// Before 12c all_users has no oracle_maintained column (ORA-00904): hide the
+/// well-known built-in accounts by name instead.
+const SYSTEM_USERS_11G: &str = "SELECT username FROM all_users WHERE username NOT IN (
+    'SYS', 'SYSTEM', 'OUTLN', 'DBSNMP', 'APPQOSSYS', 'ANONYMOUS', 'CTXSYS', 'DIP',
+    'EXFSYS', 'FLOWS_FILES', 'MDDATA', 'MDSYS', 'MGMT_VIEW', 'OLAPSYS', 'ORACLE_OCM',
+    'ORDDATA', 'ORDPLUGINS', 'ORDSYS', 'SI_INFORMTN_SCHEMA', 'SPATIAL_CSW_ADMIN_USR',
+    'SPATIAL_WFS_ADMIN_USR', 'SYSMAN', 'WMSYS', 'XDB', 'XS$NULL', 'OWBSYS', 'OWBSYS_AUDIT',
+    'APEX_PUBLIC_USER', 'TSMSYS', 'AUDSYS', 'GSMADMIN_INTERNAL', 'LBACSYS', 'DVSYS', 'DVF',
+    'OJVMSYS', 'SYSBACKUP', 'SYSDG', 'SYSKM', 'GSMCATUSER', 'GSMUSER', 'REMOTE_SCHEDULER_AGENT')
+  AND username NOT LIKE 'APEX!_%' ESCAPE '!' AND username NOT LIKE 'FLOWS!_%' ESCAPE '!'
+  ORDER BY username";
 
 impl Driver for Oracle {
     fn engine(&self) -> Engine {
@@ -324,6 +399,9 @@ impl Driver for Oracle {
     }
     fn default_schema(&self) -> Option<String> {
         Some(self.user.clone())
+    }
+    fn cancel(&self) {
+        self.session.cancel();
     }
     fn version(&self) -> Fut<String> {
         let f = self.rows("SELECT banner_full AS v FROM v$version".into(), 1);
@@ -347,13 +425,29 @@ impl Driver for Oracle {
             "SELECT SYS_CONTEXT('USERENV', 'CON_NAME') AS n FROM dual".into(),
             1,
         );
-        Box::pin(async move { Ok(f.await?.iter().map(|r| s(&r["N"])).collect()) })
+        // CON_NAME is 12c+ (multitenant); older servers have only DB_NAME.
+        let g = self.rows(
+            "SELECT SYS_CONTEXT('USERENV', 'DB_NAME') AS n FROM dual".into(),
+            1,
+        );
+        Box::pin(async move {
+            let r = match f.await {
+                Ok(r) => r,
+                Err(_) => g.await?,
+            };
+            Ok(r.iter().map(|r| s(&r["N"])).collect())
+        })
     }
     fn schemas(&self) -> Fut<Vec<String>> {
         let f = self.rows(SYSTEM_USERS.into(), 100_000);
+        let g = self.rows(SYSTEM_USERS_11G.into(), 100_000);
         let user = self.user.clone();
         Box::pin(async move {
-            let mut out: Vec<String> = f.await?.iter().map(|r| s(&r["USERNAME"])).collect();
+            let rows = match f.await {
+                Ok(r) => r,
+                Err(_) => g.await?,
+            };
+            let mut out: Vec<String> = rows.iter().map(|r| s(&r["USERNAME"])).collect();
             if !out.contains(&user) {
                 out.insert(0, user);
             }
@@ -504,12 +598,11 @@ impl Driver for Oracle {
         let sql = super::trim_sql(&sql);
         Box::pin(async move {
             db::run_db(async move {
-                let r = session
-                    .get()
-                    .await?
+                let conn = session.get().await?;
+                let r = conn
                     .query(&format!("SELECT * FROM ({sql}) WHERE 1 = 0"), &[])
                     .await
-                    .map_err(err)?;
+                    .map_err(fail(&conn))?;
                 Ok(r.columns.iter().map(|c| c.name.clone()).collect())
             })
             .await
@@ -552,7 +645,7 @@ impl Driver for Oracle {
                             affected += r.rows_affected;
                         }
                         Err(e) => {
-                            let msg = err(e);
+                            let msg = fail(&conn)(e);
                             crate::console::record(
                                 &st.sql,
                                 started,
@@ -663,13 +756,16 @@ impl Oracle {
         let label = sql.clone();
         let p = binds(params);
         db::run_logged(label, crate::console::Source::Data, async move {
-            Ok(session
-                .get()
-                .await?
-                .execute(&sql, &p)
+            session
+                .cancellable(async {
+                    let conn = session.get().await?;
+                    Ok(conn
+                        .execute(&sql, &p)
+                        .await
+                        .map_err(fail(&conn))?
+                        .rows_affected)
+                })
                 .await
-                .map_err(err)?
-                .rows_affected)
         })
         .await
     }

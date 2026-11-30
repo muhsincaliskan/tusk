@@ -1404,6 +1404,24 @@ impl TuskApp {
         cx.notify();
     }
 
+    /// Stop the run in SQL tab `ix`: stop waiting for it (statements not
+    /// yet sent are skipped) and let the driver abandon what is in flight.
+    pub fn stop_sql_in_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        if !tab.running {
+            return;
+        }
+        tab.run = None;
+        tab.running = false;
+        tab.output = crate::sql::QueryOutput::cancelled();
+        if let Some(pool) = &self.pool {
+            pool.cancel();
+        }
+        cx.notify();
+    }
+
     /// Execute the active SQL tab: whole buffer, or selection when non-empty.
     /// Run SQL in a query tab: a selection always
     /// runs as-is; otherwise `Current` runs the statement under the cursor
@@ -1440,7 +1458,7 @@ impl TuskApp {
             .map(|(c, _)| (c.name.clone(), c.database.clone()))
             .unwrap_or_default();
         let run_schema = self.current_schema.clone();
-        cx.spawn(async move |_weak, cx: &mut AsyncApp| {
+        let run = cx.spawn(async move |_weak, cx: &mut AsyncApp| {
             let t0 = std::time::Instant::now();
             let statements = db::split_statements(&sql);
             // Every statement the user runs lands in History.
@@ -1601,8 +1619,10 @@ impl TuskApp {
                     cx.notify();
                 });
             });
-        })
-        .detach();
+        });
+        if let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(ix) {
+            tab.run = Some(run);
+        }
 
         fn first_line(stmt: &str) -> String {
             let line = stmt.trim().lines().next().unwrap_or_default();
@@ -2059,6 +2079,19 @@ impl TuskApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .when(tab.running, |d| {
+                                        d.child(
+                                            Button::new("stop-sql")
+                                                .label("Stop")
+                                                .small()
+                                                .outline()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ix) = this.active_tab {
+                                                        this.stop_sql_in_tab(ix, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("run-sql-all")
                                             .label("Run All")

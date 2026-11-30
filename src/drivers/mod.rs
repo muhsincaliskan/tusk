@@ -138,6 +138,10 @@ pub trait Driver: Send + Sync + 'static {
     fn row_key(&self) -> bool {
         self.dialect().row_key().is_some()
     }
+    /// The user stopped a running query (the caller has stopped waiting):
+    /// abandon the work in flight where the engine needs that to keep its
+    /// connection usable.
+    fn cancel(&self) {}
 }
 
 /// Per-table (column, type) lists a driver keeps for typed literals.
@@ -169,6 +173,9 @@ impl Db {
     }
     pub fn row_key(&self) -> bool {
         self.0.row_key()
+    }
+    pub fn cancel(&self) {
+        self.0.cancel()
     }
     pub fn quote(&self, name: &str) -> String {
         self.dialect().quote(name)

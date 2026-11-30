@@ -26,7 +26,7 @@
 //! }
 //! ```
 
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::Arc;
 use bytes::Bytes;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -418,6 +418,66 @@ impl ConnectionInner {
         }
     }
 
+    /// Tusk patch: parse a reply whose messages may continue in further DATA
+    /// packets. python-oracledb's reader pulls the next packet whenever a
+    /// message runs past the current one; this reads only `first`, and when
+    /// `parse` runs out of bytes while the packet didn't end the response,
+    /// appends the next DATA packet's message bytes (after its 2-byte data
+    /// flags) and parses again. Without it a reply larger than the SDU (wide
+    /// rows × prefetch) failed with "buffer underflow" and left the rest of
+    /// the reply in the socket for the next call to misread.
+    ///
+    /// Any error other than the server's own (`OracleError`) leaves the
+    /// stream position unknown, so the connection is marked closed for the
+    /// caller to reopen.
+    async fn parse_spanning<T>(
+        &mut self,
+        first: &[u8],
+        mut parse: impl FnMut(&[u8]) -> Result<T>,
+    ) -> Result<T> {
+        use crate::constants::data_flags;
+        const NEXT_PACKET_WAIT: std::time::Duration = std::time::Duration::from_secs(30);
+        let flags_of = |p: &[u8]| -> u16 {
+            if p.len() >= PACKET_HEADER_SIZE + 2 {
+                u16::from_be_bytes([p[PACKET_HEADER_SIZE], p[PACKET_HEADER_SIZE + 1]])
+            } else {
+                0
+            }
+        };
+        let ends = |f: u16| f & (data_flags::END_OF_RESPONSE | data_flags::EOF) != 0;
+        let mut payload = first[PACKET_HEADER_SIZE..].to_vec();
+        let mut last_flags = flags_of(first);
+        let result = loop {
+            match parse(&payload) {
+                Err(Error::BufferUnderflow { .. }) if !ends(last_flags) => {
+                    let next = match tokio::time::timeout(NEXT_PACKET_WAIT, self.receive()).await {
+                        Ok(r) => r?,
+                        Err(_) => {
+                            break Err(Error::Protocol(
+                                "reply ended early: no further packet from the server".into(),
+                            ))
+                        }
+                    };
+                    if next.len() < PACKET_HEADER_SIZE + 2 || next[4] != PacketType::Data as u8 {
+                        break Err(Error::Protocol(format!(
+                            "reply continued with an unexpected packet (type {})",
+                            next.get(4).copied().unwrap_or(0)
+                        )));
+                    }
+                    last_flags = flags_of(&next);
+                    payload.extend_from_slice(&next[PACKET_HEADER_SIZE + 2..]);
+                }
+                r => break r,
+            }
+        };
+        if let Err(e) = &result {
+            if !matches!(e, Error::OracleError { .. }) {
+                self.state = ConnectionState::Closed;
+            }
+        }
+        result
+    }
+
     /// Tusk patch: the redirect data of a REDIRECT packet (`packet`, with its
     /// header): a 2-byte length, then the data, which continues in DATA
     /// packets when it doesn't fit (python-oracledb's `ConnectMessage`).
@@ -780,6 +840,9 @@ pub struct Connection {
     config: Config,
     closed: AtomicBool,
     id: u32,
+    // Tusk patch: the negotiated TTC field version, readable without the
+    // async lock, so error parsing can skip fields older servers don't send.
+    field_version: AtomicU8,
 }
 
 // Connection ID counter
@@ -855,12 +918,18 @@ impl Connection {
             config,
             closed: AtomicBool::new(false),
             id,
+            field_version: AtomicU8::new(crate::constants::ccap_value::FIELD_VERSION_MAX),
         };
 
         // Perform connection handshake
         conn.perform_handshake().await?;
 
         Ok(conn)
+    }
+
+    /// Negotiated TTC field version (Tusk patch).
+    fn field_version(&self) -> u8 {
+        self.field_version.load(Ordering::Relaxed)
     }
 
     /// Get the connection ID
@@ -1130,6 +1199,8 @@ impl Connection {
         let payload = &response[PACKET_HEADER_SIZE..];
         let mut protocol_msg = ProtocolMessage::new();
         protocol_msg.parse_response(payload, &mut inner.capabilities)?;
+        self.field_version
+            .store(inner.capabilities.ttc_field_version, Ordering::Relaxed);
 
         // Update server info with banner
         if let Some(banner) = &protocol_msg.server_banner {
@@ -1883,11 +1954,11 @@ impl Connection {
             return Err(Error::Protocol("Empty fetch response".to_string()));
         }
 
-        // Parse row data from response
-        let payload = &response[PACKET_HEADER_SIZE..];
+        // Parse row data from response (Tusk patch: may span packets)
         let caps = inner.capabilities.clone();
-        drop(inner); // Release lock before parsing
-        self.parse_fetch_response(payload, columns, &caps)
+        inner
+            .parse_spanning(&response, |p| self.parse_fetch_response(p, columns, &caps))
+            .await
     }
 
     /// Fetch rows from a REF CURSOR
@@ -1985,10 +2056,11 @@ impl Connection {
         }
 
         // Parse query response - use cursor's columns since they're already defined
-        let payload = &response[PACKET_HEADER_SIZE..];
+        // (Tusk patch: may span packets)
         let caps = inner.capabilities.clone();
-        drop(inner); // Release lock before parsing
-        self.parse_fetch_response(payload, cursor.columns(), &caps)
+        inner
+            .parse_spanning(&response, |p| self.parse_fetch_response(p, cursor.columns(), &caps))
+            .await
     }
 
     /// Fetch rows from an implicit result set
@@ -2055,6 +2127,8 @@ impl Connection {
         buf.skip(2)?;
 
         // Process multiple messages in the response
+        // Tusk patch: track whether the reply's last message was seen.
+        let mut ended = false;
         while buf.remaining() >= 1 {
             let msg_type = buf.read_u8()?;
 
@@ -2111,20 +2185,30 @@ impl Connection {
                             message: error_msg,
                         });
                     }
+                    ended = true;
                     break; // Error message marks end of response
                 }
                 x if x == MessageType::Status as u8 => {
                     // Status message - usually marks end
+                    ended = true;
                     break;
                 }
                 x if x == MessageType::EndOfResponse as u8 => {
+                    ended = true;
                     break;
                 }
                 _ => {
                     // Unknown message type - stop processing
+                    ended = true;
                     break;
                 }
             }
+        }
+
+        // Tusk patch: out of bytes before the reply's last message means it
+        // continues in the next packet (see `parse_spanning`).
+        if !ended {
+            return Err(Error::BufferUnderflow { needed: 1, available: 0 });
         }
 
         Ok(QueryResult {
@@ -2141,7 +2225,7 @@ impl Connection {
         let _call_status = buf.read_ub4()?; // end of call status
         buf.skip_ub2()?; // end to end seq#
         buf.skip_ub4()?; // current row number
-        buf.skip_ub2()?; // error number
+        let short_error = buf.read_ub2()? as u32; // error number (short form)
         buf.skip_ub2()?; // array elem error
         buf.skip_ub2()?; // array elem error
         let _cursor_id = buf.read_ub2()?; // cursor id
@@ -2152,8 +2236,12 @@ impl Connection {
         buf.skip(1)?; // user cursor options
         buf.skip(1)?; // UPI parameter
         let flags = buf.read_u8()?; // flags
-        // Skip rowid - fixed 10 bytes in Oracle format
-        buf.skip(10)?; // rowid is 10 bytes
+        // Rowid (Tusk patch: UB-encoded fields like the other parsers, not 10 fixed bytes)
+        buf.skip_ub4()?; // rba
+        buf.skip_ub2()?; // partition_id
+        buf.skip_ub1()?; // skip
+        buf.skip_ub4()?; // block_num
+        buf.skip_ub2()?; // slot_num
         buf.skip_ub4()?; // OS error
         buf.skip(1)?; // statement number
         buf.skip(1)?; // call number
@@ -2164,27 +2252,42 @@ impl Connection {
             buf.skip_raw_bytes_chunked()?;
         }
 
-        // Skip batch error codes
+        // Batch error codes / offsets / messages (Tusk patch: as the other parsers)
         let num_errors = buf.read_ub2()?;
         if num_errors > 0 {
-            buf.skip_raw_bytes_chunked()?;
+            buf.skip_ub1()?;
+            for _ in 0..num_errors {
+                buf.skip_ub2()?;
+            }
         }
-
-        // Skip batch error offsets
         let num_offsets = buf.read_ub4()?;
         if num_offsets > 0 {
-            buf.skip_raw_bytes_chunked()?;
+            buf.skip_ub1()?;
+            for _ in 0..num_offsets {
+                buf.skip_ub4()?;
+            }
+        }
+        let num_msgs = buf.read_ub2()?;
+        if num_msgs > 0 {
+            buf.skip_ub1()?;
+            for _ in 0..num_msgs {
+                buf.skip_ub2()?;
+                buf.read_string_with_length()?;
+                buf.skip(2)?;
+            }
         }
 
-        // Skip batch error messages
-        let temp16 = buf.read_ub2()?;
-        if temp16 > 0 {
-            buf.skip_raw_bytes_chunked()?;
+        // Extended error number + row count: 12.1+; sql_type + checksum: 20c+ (Tusk patch)
+        let fv = self.field_version();
+        let (error_num, row_count) = if fv >= crate::constants::ccap_value::FIELD_VERSION_12_1 {
+            (buf.read_ub4()?, buf.read_ub8()?)
+        } else {
+            (short_error, 0)
+        };
+        if fv >= crate::constants::ccap_value::FIELD_VERSION_20_1 {
+            buf.skip_ub4()?; // sql_type
+            buf.skip_ub4()?; // server_checksum
         }
-
-        // Read extended error info
-        let error_num = buf.read_ub4()?;
-        let row_count = buf.read_ub8()?;
         let more_rows = row_count > 0 || (flags & 0x20) != 0;
 
         // Read error message if present
@@ -2258,9 +2361,11 @@ impl Connection {
             return Err(Error::Protocol("Unexpected successful response after MARKER".to_string()));
         }
 
-        // Parse describe info to get columns
-        let payload = &response[PACKET_HEADER_SIZE..];
-        let result = self.parse_query_response(payload, &inner.capabilities)?;
+        // Parse describe info to get columns (Tusk patch: may span packets)
+        let caps = inner.capabilities.clone();
+        let result = inner
+            .parse_spanning(&response, |p| self.parse_query_response(p, &caps))
+            .await?;
 
         Ok(ScrollableCursor::new(result.cursor_id, result.columns))
     }
@@ -2347,9 +2452,14 @@ impl Connection {
             return Err(Error::Protocol("Scroll operation failed".to_string()));
         }
 
-        let payload = &response[PACKET_HEADER_SIZE..];
         // Use cursor's columns since Oracle doesn't re-send column metadata for scroll operations
-        let query_result = self.parse_query_response_with_columns(payload, &inner.capabilities, &cursor.columns)?;
+        // (Tusk patch: may span packets)
+        let caps = inner.capabilities.clone();
+        let query_result = inner
+            .parse_spanning(&response, |p| {
+                self.parse_query_response_with_columns(p, &caps, &cursor.columns)
+            })
+            .await?;
 
         // Use position from Oracle's response (rows_affected contains the row position)
         // For scrollable cursors, Oracle returns the row number in error_info.rowcount
@@ -2520,9 +2630,17 @@ impl Connection {
             return self.parse_error_response(payload);
         }
 
-        // Parse the response to extract columns and rows
-        let payload = &response[PACKET_HEADER_SIZE..];
-        let mut result = self.parse_query_response(payload, &inner.capabilities)?;
+        // Parse the response to extract columns and rows (Tusk patch: may span
+        // packets; a re-executed cached statement gets no describe info, so its
+        // rows are decoded with the columns it already knows; one that does
+        // arrive replaces them)
+        let caps = inner.capabilities.clone();
+        let known_columns = statement.columns().to_vec();
+        let mut result = inner
+            .parse_spanning(&response, |p| {
+                self.parse_query_response_with_columns(p, &caps, &known_columns)
+            })
+            .await?;
 
         // Check if any columns are LOB types that require defines
         let has_lob_columns = result.columns.iter().any(|col| col.is_lob());
@@ -2561,12 +2679,13 @@ impl Connection {
             }
 
             // Parse the response with LOB data, using the columns we already know
-            let payload = &define_response[PACKET_HEADER_SIZE..];
-            result = self.parse_query_response_with_columns(
-                payload,
-                &inner.capabilities,
-                &stmt_with_define.columns(),
-            )?;
+            // (Tusk patch: may span packets)
+            let define_columns = stmt_with_define.columns().to_vec();
+            result = inner
+                .parse_spanning(&define_response, |p| {
+                    self.parse_query_response_with_columns(p, &caps, &define_columns)
+                })
+                .await?;
         }
 
         Ok(result)
@@ -2808,8 +2927,16 @@ impl Connection {
                     // Read call status and end-to-end seq number
                     let _call_status = buf.read_ub4()?;
                     let _end_to_end_seq = buf.read_ub2()?;
-                    // Note: end_of_response only if supports_end_of_response is false
-                    // For now, we assume it's not the end
+                    // Tusk patch: ends the reply unless the server sends an
+                    // explicit END_OF_RESPONSE (python-oracledb does the same).
+                    if !caps.supports_end_of_response {
+                        end_of_response = true;
+                    }
+                }
+
+                // Tusk patch: explicit end of the reply (23.4+)
+                x if x == MessageType::EndOfResponse as u8 => {
+                    end_of_response = true;
                 }
 
                 // BitVector (21) - column presence bitmap for sparse results
@@ -2827,9 +2954,16 @@ impl Connection {
 
                 _ => {
                     // Unknown message type - break to avoid parsing errors
+                    end_of_response = true;
                     break;
                 }
             }
+        }
+
+        // Tusk patch: out of bytes before the reply's last message means it
+        // continues in the next packet (see `parse_spanning`).
+        if !end_of_response {
+            return Err(Error::BufferUnderflow { needed: 1, available: 0 });
         }
 
         Ok(QueryResult {
@@ -3527,7 +3661,7 @@ impl Connection {
         // Current row number
         buf.skip_ub4()?;
         // Error number (short form)
-        buf.skip_ub2()?;
+        let short_error = buf.read_ub2()? as u32;
         // Array elem error
         buf.skip_ub2()?;
         // Array elem error
@@ -3599,10 +3733,18 @@ impl Connection {
             }
         }
 
-        // Extended error number (UB4)
-        let error_code = buf.read_ub4()?;
-        // Row count (UB8)
-        let _row_count = buf.read_ub8()?;
+        // Extended error number (UB4) + row count (UB8): 12.1+ only (Tusk patch)
+        let error_code = if self.field_version() >= crate::constants::ccap_value::FIELD_VERSION_12_1 {
+            let code = buf.read_ub4()?;
+            let _row_count = buf.read_ub8()?;
+            code
+        } else {
+            short_error
+        };
+        if self.field_version() >= crate::constants::ccap_value::FIELD_VERSION_20_1 {
+            buf.skip_ub4()?; // sql_type (20c+)
+            buf.skip_ub4()?; // server_checksum (20c+)
+        }
 
         // Error message
         let error_msg = if error_code != 0 {
@@ -3634,7 +3776,7 @@ impl Connection {
             let _call_status = buf.read_ub4()?;  // end of call status
             buf.skip_ub2()?;  // end to end seq#
             buf.skip_ub4()?;  // current row number
-            buf.skip_ub2()?;  // error number (short form)
+            let short_error = buf.read_ub2()? as u32;  // error number (short form)
             buf.skip_ub2()?;  // array elem error
             buf.skip_ub2()?;  // array elem error
             let _cursor_id = buf.read_ub2()?;  // cursor id
@@ -3696,9 +3838,18 @@ impl Connection {
                 }
             }
 
-            // Extended error number (UB4)
-            let error_num = buf.read_ub4()?;
-            let _row_count = buf.read_ub8()?;  // row number (extended)
+            // Extended error number (UB4) + row count (UB8): 12.1+ only (Tusk patch)
+            let error_num = if self.field_version() >= crate::constants::ccap_value::FIELD_VERSION_12_1 {
+                let code = buf.read_ub4()?;
+                let _row_count = buf.read_ub8()?;
+                code
+            } else {
+                short_error
+            };
+            if self.field_version() >= crate::constants::ccap_value::FIELD_VERSION_20_1 {
+                buf.skip_ub4()?; // sql_type (20c+)
+                buf.skip_ub4()?; // server_checksum (20c+)
+            }
 
             // Read error message
             let error_msg = if error_num != 0 {
@@ -3803,9 +3954,9 @@ impl Connection {
         // End to end seq#
         buf.skip_ub2()?;
         // Current row number
-        buf.skip_ub4()?;
+        let current_row = buf.read_ub4()?;
         // Error number (short form)
-        buf.skip_ub2()?;
+        let short_error = buf.read_ub2()? as u32;
         // Array elem error
         buf.skip_ub2()?;
         // Array elem error
@@ -3877,15 +4028,20 @@ impl Connection {
             }
         }
 
-        // Extended error number (UB4)
-        let error_code = buf.read_ub4()?;
-        // Row count (UB8) - this is the rows affected!
-        let row_count = buf.read_ub8()?;
+        // Extended error number (UB4) + row count (UB8): 12.1+ only (Tusk patch;
+        // before that the short-form error and current row number above apply)
+        let fv = self.field_version();
+        let (error_code, row_count) = if fv >= crate::constants::ccap_value::FIELD_VERSION_12_1 {
+            (buf.read_ub4()?, buf.read_ub8()?)
+        } else {
+            (short_error, current_row as u64)
+        };
 
-        // Fields added in Oracle Database 20c (TTC field version >= 16)
-        // We always skip these since we support Oracle 20c+
-        buf.skip_ub4()?; // sql_type
-        buf.skip_ub4()?; // server_checksum
+        // Fields added in Oracle Database 20c (Tusk patch: only when negotiated)
+        if fv >= crate::constants::ccap_value::FIELD_VERSION_20_1 {
+            buf.skip_ub4()?; // sql_type
+            buf.skip_ub4()?; // server_checksum
+        }
 
         // Error message
         let error_msg = if error_code != 0 {
@@ -5675,5 +5831,137 @@ mod redirect_tests {
         let err = Connection::connect_with_config(config(scan_port)).await.err().unwrap();
         let msg = err.to_string();
         assert!(msg.contains(&format!("127.0.0.1:{dead_port}")) && msg.contains("connecting failed"), "{msg}");
+    }
+}
+
+// Tusk patch: replies that continue in further DATA packets.
+#[cfg(test)]
+mod spanning_tests {
+    use super::*;
+    use crate::constants::data_flags;
+    use tokio::io::AsyncWriteExt;
+    use tokio::net::TcpListener;
+
+    fn data_packet(flags: u16, msg: &[u8]) -> Vec<u8> {
+        let len = (PACKET_HEADER_SIZE + 2 + msg.len()) as u16;
+        let mut p = len.to_be_bytes().to_vec();
+        p.extend_from_slice(&[0, 0, PacketType::Data as u8, 0, 0, 0]);
+        p.extend_from_slice(&flags.to_be_bytes());
+        p.extend_from_slice(msg);
+        p
+    }
+
+    /// A connection whose server side writes `then` once connected.
+    async fn inner_with_server(then: Vec<Vec<u8>>) -> ConnectionInner {
+        let l = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = l.local_addr().unwrap();
+        tokio::spawn(async move {
+            let (mut s, _) = l.accept().await.unwrap();
+            for p in then {
+                s.write_all(&p).await.unwrap();
+            }
+            // Keep the socket open while the client reads.
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+        });
+        let mut inner = ConnectionInner::new_with_cache(0);
+        inner.stream = Some(OracleStream::Plain(TcpStream::connect(addr).await.unwrap()));
+        inner.state = ConnectionState::Ready;
+        inner
+    }
+
+    /// Data flags, then a 1-byte length and that many bytes.
+    fn length_prefixed(p: &[u8]) -> Result<Vec<u8>> {
+        let mut b = ReadBuffer::from_slice(p);
+        b.skip(2)?;
+        let n = b.read_u8()? as usize;
+        b.read_bytes_vec(n)
+    }
+
+    #[tokio::test]
+    async fn test_message_split_across_packets() {
+        let mut inner = inner_with_server(vec![data_packet(0, b"fghij")]).await;
+        let first = data_packet(0, &[10, b'a', b'b', b'c', b'd', b'e']);
+        let got = inner.parse_spanning(&first, length_prefixed).await.unwrap();
+        assert_eq!(got, b"abcdefghij");
+        assert_eq!(inner.state, ConnectionState::Ready);
+    }
+
+    #[tokio::test]
+    async fn test_message_split_across_three_packets() {
+        let mut inner =
+            inner_with_server(vec![data_packet(0, b"def"), data_packet(0, b"ghij")]).await;
+        let first = data_packet(0, &[10, b'a', b'b', b'c']);
+        let got = inner.parse_spanning(&first, length_prefixed).await.unwrap();
+        assert_eq!(got, b"abcdefghij");
+    }
+
+    #[tokio::test]
+    async fn test_underflow_after_end_of_reply_is_an_error() {
+        let mut inner = inner_with_server(vec![]).await;
+        let first = data_packet(data_flags::EOF, &[10, b'a']);
+        let err = inner.parse_spanning(&first, length_prefixed).await.unwrap_err();
+        assert!(matches!(err, Error::BufferUnderflow { .. }), "{err}");
+        // The stream position is unknown: the caller must reconnect.
+        assert_eq!(inner.state, ConnectionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_non_data_continuation_closes_the_connection() {
+        let mut marker = data_packet(0, &[1]);
+        marker[4] = PacketType::Marker as u8;
+        let mut inner = inner_with_server(vec![marker]).await;
+        let first = data_packet(0, &[10, b'a']);
+        let err = inner.parse_spanning(&first, length_prefixed).await.unwrap_err();
+        assert!(matches!(err, Error::Protocol(_)), "{err}");
+        assert_eq!(inner.state, ConnectionState::Closed);
+    }
+
+    #[tokio::test]
+    async fn test_server_error_keeps_the_connection() {
+        let mut inner = inner_with_server(vec![]).await;
+        let first = data_packet(0, &[0]);
+        let err = inner
+            .parse_spanning(&first, |_| -> Result<()> {
+                Err(Error::OracleError { code: 942, message: "ORA-00942".into() })
+            })
+            .await
+            .unwrap_err();
+        assert!(matches!(err, Error::OracleError { code: 942, .. }));
+        assert_eq!(inner.state, ConnectionState::Ready);
+    }
+
+    fn offline_connection() -> Connection {
+        Connection {
+            inner: Arc::new(Mutex::new(ConnectionInner::new_with_cache(0))),
+            config: Config::new("127.0.0.1", 1, "svc", "u", "p"),
+            closed: AtomicBool::new(false),
+            id: 0,
+            field_version: AtomicU8::new(crate::constants::ccap_value::FIELD_VERSION_19_1),
+        }
+    }
+
+    #[test]
+    fn test_fetch_reply_without_last_message_is_incomplete() {
+        let conn = offline_connection();
+        let caps = Capabilities::default();
+        // A BitVector (no columns) and nothing after it: more must follow.
+        let partial = [0u8, 0, MessageType::BitVector as u8, 0];
+        let err = conn.parse_fetch_response(&partial, &[], &caps).unwrap_err();
+        assert!(matches!(err, Error::BufferUnderflow { .. }), "{err}");
+        // The same followed by STATUS is complete.
+        let whole = [0u8, 0, MessageType::BitVector as u8, 0, MessageType::Status as u8];
+        assert!(conn.parse_fetch_response(&whole, &[], &caps).unwrap().rows.is_empty());
+    }
+
+    #[test]
+    fn test_query_reply_without_last_message_is_incomplete() {
+        let conn = offline_connection();
+        let caps = Capabilities::default();
+        let partial = [0u8, 0, MessageType::BitVector as u8, 0];
+        let err = conn.parse_query_response(&partial, &caps).unwrap_err();
+        assert!(matches!(err, Error::BufferUnderflow { .. }), "{err}");
+        // STATUS (call status ub4 0, seq ub2 0) ends it before 23.4.
+        let whole = [0u8, 0, MessageType::BitVector as u8, 0, MessageType::Status as u8, 0, 0];
+        assert!(conn.parse_query_response(&whole, &caps).unwrap().rows.is_empty());
     }
 }
