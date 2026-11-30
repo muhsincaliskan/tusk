@@ -6319,6 +6319,7 @@ dependencies = [
  "bytes",
  "cbc 0.1.2",
  "chrono",
+ "des",
  "hex",
  "hmac 0.12.1",
  "hostname",

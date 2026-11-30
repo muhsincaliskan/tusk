@@ -1201,6 +1201,9 @@ impl Connection {
                 }
             }
 
+            // Tusk patch: the 10g verifier's combo key depends on the
+            // server's logon capabilities.
+            auth.set_server_logon_types(inner.capabilities.server_logon_types);
             auth.parse_response(&response[PACKET_HEADER_SIZE..])?;
         }
 

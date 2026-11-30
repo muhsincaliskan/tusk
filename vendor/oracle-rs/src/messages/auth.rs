@@ -15,9 +15,10 @@ use std::collections::HashMap;
 
 use crate::buffer::{ReadBuffer, WriteBuffer};
 use crate::capabilities::Capabilities;
-use crate::constants::{auth_mode, verifier_type, FunctionCode, MessageType, PacketType, PACKET_HEADER_SIZE};
+use crate::constants::{auth_mode, ccap_value, verifier_type, FunctionCode, MessageType, PacketType, PACKET_HEADER_SIZE};
 use crate::crypto::{
-    decrypt_cbc_192, decrypt_cbc_256, encrypt_cbc_192, encrypt_cbc_256_pkcs7,
+    decrypt_cbc_128, decrypt_cbc_192, decrypt_cbc_256, encrypt_cbc_128_pkcs7, encrypt_cbc_192,
+    encrypt_cbc_256_pkcs7, generate_10g_combo_key, generate_10g_password_key,
     generate_11g_combo_key, generate_11g_password_hash, generate_12c_combo_key,
     generate_12c_password_hash, generate_salt, generate_session_key_part, pbkdf2_derive,
 };
@@ -111,6 +112,8 @@ pub struct AuthMessage {
     _service_name: String,
     /// Sequence number for protocol messages
     sequence_number: u8,
+    /// Tusk patch: the server's compile-time LOGON_TYPES capability byte
+    server_logon_types: u8,
 }
 
 /// Authentication phase
@@ -154,7 +157,15 @@ impl AuthMessage {
             driver_name: format!("oracle-rs : {}", env!("CARGO_PKG_VERSION")),
             _service_name: service_name.to_string(),
             sequence_number: 1,
+            server_logon_types: 0,
         }
+    }
+
+    /// Tusk patch: set the server's compile-time LOGON_TYPES capability byte
+    /// (from the protocol negotiation) before parsing the phase one response.
+    /// The 10g verifier derives its combo key with PBKDF2 when O7LOGON is set.
+    pub fn set_server_logon_types(&mut self, logon_types: u8) {
+        self.server_logon_types = logon_types;
     }
 
     /// Set the sequence number for protocol messages
@@ -341,8 +352,15 @@ impl AuthMessage {
 
         // Session key (client portion)
         let session_key_hex = hex::encode_upper(session_key);
-        // For 12c, use first 64 chars; for 11g, use first 96 chars
-        let key_len = if self.verifier_type == verifier_type::V12C { 64 } else { 96 };
+        // For 12c (and, Tusk patch, 10g: a 32-byte key), use first 64 chars;
+        // for 11g, use first 96 chars
+        let key_len = if self.verifier_type == verifier_type::V12C
+            || self.verifier_type == verifier_type::V10G
+        {
+            64
+        } else {
+            96
+        };
         let key_str = &session_key_hex[..key_len.min(session_key_hex.len())];
         self.write_key_value(&mut buf, "AUTH_SESSKEY", key_str, 1)?;
 
@@ -496,6 +514,9 @@ impl AuthMessage {
             verifier_type::V11G_1 | verifier_type::V11G_2 => {
                 self.generate_11g_verifier(&vfr_bytes, &server_key_bytes)
             }
+            // Tusk patch: the legacy 10g verifier (no salt; keyed on the
+            // username and password).
+            verifier_type::V10G => self.generate_10g_verifier(&server_key_bytes),
             _ => Err(Error::UnsupportedVerifierType(self.verifier_type)),
         }
     }
@@ -560,6 +581,54 @@ impl AuthMessage {
         Ok(())
     }
 
+    /// Tusk patch: generate the 10g verifier (verifier type 0x939), following
+    /// go-ora's handling of verifier 2361.
+    ///
+    /// The AES-128 key is the DES-based 10g password hash plus 8 zero bytes.
+    /// The server's 32-byte session key part is decrypted with it (no padding
+    /// removed), the client's 32-byte part is encrypted with PKCS7 padding and
+    /// sent truncated to 64 hex chars, and the 16-byte combo key comes from
+    /// PBKDF2 when the server sets O7LOGON and sent a CSK salt, else from MD5.
+    fn generate_10g_verifier(&mut self, server_key: &[u8]) -> Result<()> {
+        let password_key = generate_10g_password_key(&self.username, &self.password);
+
+        // Decrypt server's session key part
+        let session_key_part_a = decrypt_cbc_128(&password_key, server_key)?;
+        if session_key_part_a.len() < 32 {
+            return Err(Error::Protocol(format!(
+                "AUTH_SESSKEY too short for the 10g verifier: {} bytes",
+                session_key_part_a.len()
+            )));
+        }
+
+        // Generate client's session key part (same length as server's)
+        let session_key_part_b = generate_session_key_part(session_key_part_a.len());
+
+        // Encrypt client's part (PKCS7; phase two sends only its first 32 bytes)
+        let encrypted_client_key = encrypt_cbc_128_pkcs7(&password_key, &session_key_part_b)?;
+        self.client_session_key = Some(encrypted_client_key);
+
+        // Generate combo key
+        let csk_salt = if self.server_logon_types & ccap_value::O7LOGON != 0 {
+            match &self.session_data.auth_pbkdf2_csk_salt {
+                Some(salt) => Some(hex::decode(salt).map_err(|e| {
+                    Error::Protocol(format!("Invalid CSK_SALT hex: {}", e))
+                })?),
+                None => None,
+            }
+        } else {
+            None
+        };
+        let sder_count = self.session_data.auth_pbkdf2_sder_count.unwrap_or(0);
+        self.combo_key = Some(generate_10g_combo_key(
+            &session_key_part_a,
+            &session_key_part_b,
+            csk_salt.as_deref().map(|salt| (salt, sder_count)),
+        ));
+
+        Ok(())
+    }
+
     /// Encrypt the password using the combo key
     fn encode_password(&self) -> Result<String> {
         let combo_key = self.combo_key.as_ref()
@@ -573,6 +642,9 @@ impl AuthMessage {
         // Encrypt based on verifier type (uses PKCS7 padding)
         let encrypted = if self.verifier_type == verifier_type::V12C {
             encrypt_cbc_256_pkcs7(combo_key, &password_with_salt)?
+        } else if self.verifier_type == verifier_type::V10G {
+            // Tusk patch: 10g uses a 16-byte (AES-128) combo key.
+            encrypt_cbc_128_pkcs7(combo_key, &password_with_salt)?
         } else {
             encrypt_cbc_192(combo_key, &password_with_salt)?
         };
@@ -623,6 +695,9 @@ impl AuthMessage {
 
             let decrypted = if self.verifier_type == verifier_type::V12C {
                 decrypt_cbc_256(combo_key, &encrypted)?
+            } else if self.verifier_type == verifier_type::V10G {
+                // Tusk patch: 10g uses a 16-byte (AES-128) combo key.
+                decrypt_cbc_128(combo_key, &encrypted)?
             } else {
                 decrypt_cbc_192(combo_key, &encrypted)?
             };
@@ -728,6 +803,82 @@ mod tests {
 
         msg.clear_password();
         assert!(msg.password.is_empty());
+    }
+
+    /// Tusk patch: play the server's side of a 10g (0x939) login against
+    /// `AuthMessage`: hand it an AUTH_SESSKEY, then recover the client's key
+    /// part and the password from what phase two sends, and check that a
+    /// server response encrypted with the combo key verifies.
+    fn run_10g_round_trip(logon_types: u8, csk_salt: Option<&str>) {
+        use crate::crypto::{generate_10g_password_key, generate_session_key_part};
+
+        let password = b"Tiger#10g"; // gitleaks:allow (test fixture)
+        let mut msg = AuthMessage::new("scott", password, "ORCL");
+        msg.set_server_logon_types(logon_types);
+
+        // The server's side: its key part, encrypted with the 10g hash key
+        let key = generate_10g_password_key("SCOTT", password);
+        let part_a = generate_session_key_part(32);
+        let server_sesskey = encrypt_cbc_128_pkcs7(&key, &part_a).unwrap();
+        msg.session_data = SessionData {
+            auth_sesskey: Some(hex::encode_upper(&server_sesskey[..32])),
+            auth_vfr_data: Some(String::new()),
+            auth_pbkdf2_csk_salt: csk_salt.map(str::to_string),
+            auth_pbkdf2_sder_count: csk_salt.map(|_| 3),
+            ..SessionData::default()
+        };
+        msg.verifier_type = verifier_type::V10G;
+        msg.phase = AuthPhase::Two;
+        msg.generate_verifier().unwrap();
+
+        // Phase two carries a 64-hex AUTH_SESSKEY and no speedy key
+        let packet = msg.build_request(&Capabilities::new(), false).unwrap();
+        let find = |needle: &[u8]| packet.windows(needle.len()).position(|w| w == needle);
+        assert!(find(b"AUTH_PBKDF2_SPEEDY_KEY").is_none());
+        let client_hex = hex::encode_upper(&msg.client_session_key.clone().unwrap()[..32]);
+        assert!(find(client_hex.as_bytes()).is_some());
+        let longer = hex::encode_upper(&msg.client_session_key.clone().unwrap()[..33]);
+        assert!(find(longer.as_bytes()).is_none());
+
+        // The server decrypts the client's part and derives the same combo key
+        let part_b = decrypt_cbc_128(&key, &hex::decode(&client_hex).unwrap()).unwrap();
+        let salt = csk_salt
+            .filter(|_| logon_types & ccap_value::O7LOGON != 0)
+            .map(|s| hex::decode(s).unwrap());
+        let combo = generate_10g_combo_key(&part_a, &part_b, salt.as_deref().map(|s| (s, 3)));
+        assert_eq!(combo.len(), 16);
+        assert_eq!(msg.combo_key(), Some(combo.as_slice()));
+
+        // ...and recovers the password (case kept) from AUTH_PASSWORD
+        let encoded = hex::decode(msg.encode_password().unwrap()).unwrap();
+        let decrypted = decrypt_cbc_128(&combo, &encoded).unwrap();
+        let pad = *decrypted.last().unwrap() as usize;
+        assert_eq!(&decrypted[16..decrypted.len() - pad], password);
+
+        // The server's response verifies; a wrong one does not
+        let mut response = vec![0x5Au8; 16];
+        response.extend_from_slice(b"SERVER_TO_CLIENT");
+        let encrypted = encrypt_cbc_128_pkcs7(&combo, &response).unwrap();
+        msg.session_data.auth_svr_response = Some(hex::encode_upper(&encrypted));
+        assert!(msg.verify_server_response().is_ok());
+        let wrong = encrypt_cbc_128_pkcs7(&[7u8; 16], &response).unwrap();
+        msg.session_data.auth_svr_response = Some(hex::encode_upper(&wrong));
+        assert!(msg.verify_server_response().is_err());
+    }
+
+    #[test]
+    fn test_10g_round_trip_md5_combo_key() {
+        run_10g_round_trip(0, None);
+        // A CSK salt without O7LOGON still uses the MD5 combo key
+        run_10g_round_trip(ccap_value::O5LOGON, Some("F82C7BE30741A8C60699AFB6A9F3FE59"));
+    }
+
+    #[test]
+    fn test_10g_round_trip_pbkdf2_combo_key() {
+        run_10g_round_trip(
+            ccap_value::O5LOGON | ccap_value::O7LOGON,
+            Some("F82C7BE30741A8C60699AFB6A9F3FE59"),
+        );
     }
 
     #[test]

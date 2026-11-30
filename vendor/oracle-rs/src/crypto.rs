@@ -19,6 +19,9 @@ type Aes256CbcEnc = cbc::Encryptor<aes::Aes256>;
 type Aes256CbcDec = cbc::Decryptor<aes::Aes256>;
 type Aes192CbcEnc = cbc::Encryptor<aes::Aes192>;
 type Aes192CbcDec = cbc::Decryptor<aes::Aes192>;
+// Tusk patch: AES-128 for the 10g verifier (0x939).
+type Aes128CbcEnc = cbc::Encryptor<aes::Aes128>;
+type Aes128CbcDec = cbc::Decryptor<aes::Aes128>;
 
 /// Zero IV used for Oracle's AES-CBC encryption
 const ZERO_IV: [u8; 16] = [0u8; 16];
@@ -153,6 +156,57 @@ pub fn decrypt_cbc_192(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
     Ok(plaintext.to_vec())
 }
 
+/// Tusk patch: encrypt data using AES-128-CBC with zero IV and PKCS7 padding
+/// (for 10g authentication).
+pub fn encrypt_cbc_128_pkcs7(key: &[u8], plaintext: &[u8]) -> Result<Vec<u8>> {
+    if key.len() != 16 {
+        return Err(Error::Protocol(format!(
+            "AES-128 key must be 16 bytes, got {}",
+            key.len()
+        )));
+    }
+
+    // PKCS7 always pads, a full block when the plaintext is block-aligned
+    let block_size = 16;
+    let padding_len = block_size - (plaintext.len() % block_size);
+    let mut buffer = plaintext.to_vec();
+    buffer.extend(std::iter::repeat(padding_len as u8).take(padding_len));
+    let total_len = buffer.len();
+
+    let cipher = Aes128CbcEnc::new(key.into(), &ZERO_IV.into());
+    let ciphertext = cipher
+        .encrypt_padded_mut::<NoPadding>(&mut buffer, total_len)
+        .map_err(|e| Error::Protocol(format!("AES encryption failed: {}", e)))?;
+
+    Ok(ciphertext.to_vec())
+}
+
+/// Tusk patch: decrypt data using AES-128-CBC with zero IV, no padding removed
+/// (for 10g authentication).
+pub fn decrypt_cbc_128(key: &[u8], ciphertext: &[u8]) -> Result<Vec<u8>> {
+    if key.len() != 16 {
+        return Err(Error::Protocol(format!(
+            "AES-128 key must be 16 bytes, got {}",
+            key.len()
+        )));
+    }
+
+    if ciphertext.is_empty() || ciphertext.len() % 16 != 0 {
+        return Err(Error::Protocol(format!(
+            "Ciphertext length must be a multiple of 16 bytes, got {}",
+            ciphertext.len()
+        )));
+    }
+
+    let cipher = Aes128CbcDec::new(key.into(), &ZERO_IV.into());
+    let mut buffer = ciphertext.to_vec();
+    let plaintext = cipher
+        .decrypt_padded_mut::<NoPadding>(&mut buffer)
+        .map_err(|e| Error::Protocol(format!("AES decryption failed: {}", e)))?;
+
+    Ok(plaintext.to_vec())
+}
+
 /// Derive a key using PBKDF2-HMAC-SHA512
 ///
 /// Used for Oracle 12c+ authentication to derive session keys.
@@ -166,6 +220,8 @@ pub fn pbkdf2_derive(password: &[u8], salt: &[u8], iterations: u32, length: usiz
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u32)]
 pub enum VerifierType {
+    /// Tusk patch: Oracle 10g verifier (DES-based password hash)
+    V10g = 0x939,
     /// Oracle 11g Release 1 verifier (O5LOGON)
     V11g1 = 0xB152,
     /// Oracle 11g Release 2 verifier
@@ -179,6 +235,7 @@ impl TryFrom<u32> for VerifierType {
 
     fn try_from(value: u32) -> Result<Self> {
         match value {
+            0x939 => Ok(VerifierType::V10g),
             0xB152 => Ok(VerifierType::V11g1),
             0x1B25 => Ok(VerifierType::V11g2),
             0x4815 => Ok(VerifierType::V12c),
@@ -239,6 +296,90 @@ pub fn generate_11g_password_hash(password: &[u8], verifier_data: &[u8]) -> Vec<
     let mut result = hash.to_vec();
     result.extend_from_slice(&[0u8; 4]);
     result
+}
+
+/// Tusk patch: the Oracle 10g password hash (the DES-based verifier stored for
+/// verifier type 0x939), as go-ora's `getKeyFromUserNameAndPassword` computes it.
+///
+/// Username and password are uppercased (the 10g hash is case-insensitive)
+/// and encoded as UTF-16BE, zero-padded to a multiple of 8 bytes, then run
+/// through DES-CBC (zero IV) under the fixed key 0x0123456789ABCDEF. The last
+/// ciphertext block is the key for a second DES-CBC pass over the same input,
+/// whose last block is the 8-byte hash.
+pub fn generate_10g_password_hash(username: &str, password: &[u8]) -> [u8; 8] {
+    let mut input: Vec<u8> = username
+        .to_uppercase()
+        .encode_utf16()
+        .chain(String::from_utf8_lossy(password).to_uppercase().encode_utf16())
+        .flat_map(u16::to_be_bytes)
+        .collect();
+    let rem = input.len() % 8;
+    if rem != 0 {
+        input.resize(input.len() + 8 - rem, 0);
+    }
+
+    let key1 = des_cbc_mac(&[0x01, 0x23, 0x45, 0x67, 0x89, 0xAB, 0xCD, 0xEF], &input);
+    des_cbc_mac(&key1, &input)
+}
+
+/// Tusk patch: the last block of DES-CBC (zero IV) over block-aligned `input`.
+fn des_cbc_mac(key: &[u8; 8], input: &[u8]) -> [u8; 8] {
+    use des::cipher::{BlockCipherEncrypt, KeyInit};
+
+    let cipher = des::Des::new(&(*key).into());
+    let mut state = [0u8; 8];
+    for chunk in input.chunks_exact(8) {
+        for (s, b) in state.iter_mut().zip(chunk) {
+            *s ^= b;
+        }
+        let mut block = state.into();
+        cipher.encrypt_block(&mut block);
+        state = block.into();
+    }
+    state
+}
+
+/// Tusk patch: the AES-128 key for the 10g verifier: the 8-byte 10g hash
+/// followed by 8 zero bytes.
+pub fn generate_10g_password_key(username: &str, password: &[u8]) -> Vec<u8> {
+    let mut key = generate_10g_password_hash(username, password).to_vec();
+    key.extend_from_slice(&[0u8; 8]);
+    key
+}
+
+/// Tusk patch: the combo key for 10g authentication (16 bytes, AES-128), as
+/// go-ora's `generatePasswordEncKey` derives it for verifier 2361.
+///
+/// When the server's compile-time capabilities have O7LOGON set and it sent a
+/// CSK salt (`pbkdf2` is `Some((salt, sder_count))`), the key is
+/// PBKDF2-HMAC-SHA512 over the uppercase hex of the first halves of the
+/// client and server key parts. Otherwise it is the MD5 of bytes 16..32 of
+/// the two parts XORed.
+pub fn generate_10g_combo_key(
+    session_key_part_a: &[u8],
+    session_key_part_b: &[u8],
+    pbkdf2: Option<(&[u8], u32)>,
+) -> Vec<u8> {
+    match pbkdf2 {
+        Some((salt, iterations)) => {
+            let half_b = session_key_part_b.len() / 2;
+            let half_a = session_key_part_a.len() / 2;
+            let combined = format!(
+                "{}{}",
+                hex::encode_upper(&session_key_part_b[..half_b]),
+                hex::encode_upper(&session_key_part_a[..half_a])
+            );
+            pbkdf2_derive(combined.as_bytes(), salt, iterations, 16)
+        }
+        None => {
+            let xored: Vec<u8> = session_key_part_a[16..32]
+                .iter()
+                .zip(&session_key_part_b[16..32])
+                .map(|(a, b)| a ^ b)
+                .collect();
+            Md5::digest(&xored).to_vec()
+        }
+    }
 }
 
 /// Generate the combo key for Oracle 12c authentication
@@ -351,6 +492,7 @@ mod tests {
         assert_eq!(VerifierType::try_from(0xB152).unwrap(), VerifierType::V11g1);
         assert_eq!(VerifierType::try_from(0x1B25).unwrap(), VerifierType::V11g2);
         assert_eq!(VerifierType::try_from(0x4815).unwrap(), VerifierType::V12c);
+        assert_eq!(VerifierType::try_from(0x939).unwrap(), VerifierType::V10g);
         assert!(VerifierType::try_from(0x9999).is_err());
     }
 
@@ -421,6 +563,70 @@ mod tests {
         assert!(decrypt_cbc_256(&bad_key, &[0u8; 16]).is_err());
         assert!(encrypt_cbc_192(&bad_key, plaintext).is_err());
         assert!(decrypt_cbc_192(&bad_key, &[0u8; 16]).is_err());
+        assert!(encrypt_cbc_128_pkcs7(&bad_key, plaintext).is_err());
+        assert!(decrypt_cbc_128(&bad_key, &[0u8; 16]).is_err());
+    }
+
+    /// Tusk patch: the classic published Oracle 10g password hashes, which
+    /// go-ora's `getKeyFromUserNameAndPassword` also produces.
+    #[test]
+    fn test_10g_password_hash_known_vectors() {
+        let cases: [(&str, &[u8], &str); 4] = [
+            ("SCOTT", b"TIGER", "F894844C34402B67"), // gitleaks:allow (test fixture)
+            ("scott", b"tiger", "F894844C34402B67"), // gitleaks:allow (test fixture)
+            ("SYSTEM", b"MANAGER", "D4DF7931AB130E37"), // gitleaks:allow (test fixture)
+            ("SYS", b"CHANGE_ON_INSTALL", "D4C5016086B2DC6A"), // gitleaks:allow (test fixture)
+        ];
+        for (user, password, expected) in cases {
+            let hash = generate_10g_password_hash(user, password);
+            assert_eq!(hex::encode_upper(hash), expected, "{user}");
+        }
+        let key = generate_10g_password_key("SCOTT", b"TIGER"); // gitleaks:allow (test fixture)
+        assert_eq!(hex::encode_upper(key), "F894844C34402B670000000000000000");
+    }
+
+    /// Tusk patch: the 10g flow with fixed values, checked against go-ora's
+    /// functions (copied verbatim into a Go program) for verifier 2361.
+    #[test]
+    fn test_10g_full_crypto_flow_matches_go_ora() {
+        let key = generate_10g_password_key("SCOTT", b"tiger"); // gitleaks:allow (test fixture)
+        let part_a: Vec<u8> = (0u8..32).collect();
+        let part_b: Vec<u8> = (0x20u8..0x40).collect();
+
+        // The server's AUTH_SESSKEY for part A, and decrypting it back
+        let server_key = encrypt_cbc_128_pkcs7(&key, &part_a).unwrap();
+        assert_eq!(
+            hex::encode_upper(&server_key[..32]),
+            "4D51E9B882EE23C8CB8699203E4928B0D822A39F61B958F966389FE369A89921"
+        );
+        assert_eq!(decrypt_cbc_128(&key, &server_key[..32]).unwrap(), part_a);
+
+        // The client's AUTH_SESSKEY (first 32 bytes of the PKCS7 ciphertext)
+        let client_key = encrypt_cbc_128_pkcs7(&key, &part_b).unwrap();
+        assert_eq!(client_key.len(), 48);
+        assert_eq!(
+            hex::encode_upper(&client_key[..32]),
+            "AF2E9BF11123A3EAEAFD33F490FB7B2E4C9356B22784E70E0274B361EFFFD0FC"
+        );
+
+        // Combo keys: MD5 (no O7LOGON) and PBKDF2 (O7LOGON + CSK salt)
+        let md5_key = generate_10g_combo_key(&part_a, &part_b, None);
+        assert_eq!(hex::encode_upper(&md5_key), "A9473DED85AA51851DEB4859CDD53F98");
+        let csk_salt = hex::decode("F82C7BE30741A8C60699AFB6A9F3FE59").unwrap();
+        let pbkdf2_key = generate_10g_combo_key(&part_a, &part_b, Some((&csk_salt, 3)));
+        assert_eq!(hex::encode_upper(&pbkdf2_key), "87439218D05B7E68A41FFDADC3757F9A");
+
+        // AUTH_PASSWORD with a fixed salt
+        let mut salted = hex::decode("00112233445566778899AABBCCDDEEFF").unwrap();
+        salted.extend_from_slice(b"tiger"); // gitleaks:allow (test fixture)
+        assert_eq!(
+            hex::encode_upper(encrypt_cbc_128_pkcs7(&md5_key, &salted).unwrap()),
+            "A39AC7182D8A1016D364E30E2EA1FFDF2ACC7F244FADD1407B0A954596971CE7"
+        );
+        assert_eq!(
+            hex::encode_upper(encrypt_cbc_128_pkcs7(&pbkdf2_key, &salted).unwrap()),
+            "EE6369F86BA2F42E2D6FA718B388384B0B7BBF71EDEAED99FC642E38BA381233"
+        );
     }
 
     /// Test that our 12c password hash matches Python oracledb output exactly

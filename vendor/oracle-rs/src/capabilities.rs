@@ -44,6 +44,10 @@ pub struct Capabilities {
     pub supports_request_boundaries: bool,
     /// Combo key derived during authentication (for encryption)
     pub combo_key: Option<Vec<u8>>,
+    /// Tusk patch: the server's compile-time LOGON_TYPES capability byte
+    /// (0 until the protocol negotiation); the 10g verifier's combo key
+    /// depends on its O7LOGON bit.
+    pub server_logon_types: u8,
 }
 
 impl Default for Capabilities {
@@ -71,6 +75,7 @@ impl Capabilities {
             supports_pipelining: false,
             supports_request_boundaries: false,
             combo_key: None,
+            server_logon_types: 0,
         };
 
         caps.init_compile_caps();
@@ -177,6 +182,12 @@ impl Capabilities {
 
     /// Adjust capabilities based on server's compile-time capabilities
     pub fn adjust_for_server_compile_caps(&mut self, server_caps: &[u8]) {
+        // Tusk patch: keep the server's logon types for the 10g verifier.
+        self.server_logon_types = server_caps
+            .get(ccap_index::LOGON_TYPES)
+            .copied()
+            .unwrap_or(0);
+
         // Adjust field version to minimum of client and server
         if server_caps.len() > ccap_index::FIELD_VERSION {
             let server_version = server_caps[ccap_index::FIELD_VERSION];

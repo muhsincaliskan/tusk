@@ -361,6 +361,8 @@ pub mod auth_mode {
 /// Authentication verifier type constants
 #[allow(missing_docs)]
 pub mod verifier_type {
+    /// Tusk patch: the legacy 10g verifier (DES-based password hash).
+    pub const V10G: u32 = 0x939;
     pub const V11G_1: u32 = 0xb152;
     pub const V11G_2: u32 = 0x1b25;
     pub const V12C: u32 = 0x4815;

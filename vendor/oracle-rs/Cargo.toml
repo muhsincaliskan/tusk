@@ -66,6 +66,10 @@ version = "1"
 [dependencies.cbc]
 version = "0.1"
 
+# Tusk patch: DES for the 10g password verifier (0x939).
+[dependencies.des]
+version = "0.9"
+
 [dependencies.chrono]
 version = "0.4"
 
