@@ -715,7 +715,7 @@ pub fn parse_url(url: &str) -> Option<ParsedUrl> {
     Some(out)
 }
 
-/// `mongodb://user:pass@hosts/db?opts` as `mongodb://hosts/db?opts`.
+/// A Mongo URL with its `user:password@` part removed, hosts and options kept.
 fn mongo_url_without_credentials(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
@@ -771,7 +771,7 @@ mod tests {
     #[test]
     fn mongo_urls_keep_hosts_and_options_in_path() {
         let u = super::parse_url(
-            "mongodb://u:p%40ss@h1:27017,h2:27018/app?replicaSet=rs0&authSource=admin",
+            "mongodb://u:p%40ss@h1:27017,h2:27018/app?replicaSet=rs0&authSource=admin", // gitleaks:allow (test fixture)
         )
         .unwrap();
         assert_eq!(u.engine, Engine::MongoDb);

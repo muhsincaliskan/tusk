@@ -1,0 +1,4 @@
+# Dummy credentials in the MongoDB URL-import test fixture and its doc comment (e8cc259).
+# Suppress only these historical findings; all other secrets remain checked.
+e8cc259246a2b3c7f07f2acdea286d220eb41d56:src/engine.rs:generic-credential-uri:718
+e8cc259246a2b3c7f07f2acdea286d220eb41d56:src/engine.rs:generic-credential-uri:774
