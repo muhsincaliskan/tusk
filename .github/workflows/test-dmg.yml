@@ -1,0 +1,62 @@
+name: Test DMG
+
+# An unsigned arm64 DMG for trying a branch on a Mac. Not a release:
+# no Developer ID, no notarization, and in-app updates are turned off so the
+# upstream appcast can't replace the test build.
+on:
+  workflow_dispatch:
+  push:
+    branches: ["claude/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-dmg-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  dmg:
+    name: Unsigned DMG
+    runs-on: macos-15
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Toolchain and bundled tools
+        run: |
+          rustup show active-toolchain || rustup toolchain install
+          brew install --quiet libpq go
+
+      - name: Build Tusk.app
+        run: scripts/bundle.sh
+
+      - name: Turn off in-app updates and sign ad hoc
+        run: |
+          app=target/release/bundle/Tusk.app
+          for key in SUEnableAutomaticChecks SUAutomaticallyUpdate; do
+            /usr/libexec/PlistBuddy -c "Set :$key false" "$app/Contents/Info.plist"
+          done
+          codesign --force --deep --sign - --identifier ai.reyz.tusk "$app"
+
+      - name: DMG
+        id: dmg
+        run: |
+          short="${GITHUB_SHA::7}"
+          stage="$RUNNER_TEMP/dmg"
+          mkdir -p "$stage"
+          ditto target/release/bundle/Tusk.app "$stage/Tusk.app"
+          ln -s /Applications "$stage/Applications"
+          dmg="target/release/bundle/Tusk-test-$short-arm64.dmg"
+          hdiutil create -volname "Tusk test $short" -srcfolder "$stage" -ov -format UDZO "$dmg" >/dev/null
+          echo "name=Tusk-test-$short-arm64" >> "$GITHUB_OUTPUT"
+          echo "path=$dmg" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ${{ steps.dmg.outputs.name }}
+          path: ${{ steps.dmg.outputs.path }}
+          retention-days: 14
+          if-no-files-found: error
