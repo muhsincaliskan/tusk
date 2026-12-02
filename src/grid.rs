@@ -1580,7 +1580,7 @@ fn cell_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    use crate::copy_as::{CopyFormat, Target, format_rows};
+    use crate::copy_as::{CopyFormat, Literal, Target, format_rows};
     use crate::filter::FilterOp;
     let d = entity.read(cx).delegate();
     let editable = d.editable;
@@ -1606,10 +1606,12 @@ fn cell_menu(
                 let Some(row) = d.row_values(row_ix) else {
                     return;
                 };
+                let literals = Literal::for_columns(crate::db::dialect(), &d.metas);
                 let target = Target {
                     schema: &d.schema,
                     table: &d.table,
                     key: &key,
+                    literals: &literals,
                 };
                 let out = format_rows(fmt, &cols, &[row], Some(&target), fmt != CopyFormat::Json);
                 cx.write_to_clipboard(ClipboardItem::new_string(out));

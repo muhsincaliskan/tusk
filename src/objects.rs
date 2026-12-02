@@ -515,9 +515,8 @@ pub async fn fetch_all_rows(
     schema: &str,
     name: &str,
     where_sql: Option<db::WhereClause>,
-) -> DbResult<(Vec<String>, Vec<Vec<Value>>)> {
+) -> DbResult<(Vec<db::GridColumnMeta>, Vec<Vec<Value>>)> {
     let cols = db::fetch_columns(pool, schema, name).await?;
-    let names: Vec<String> = cols.iter().map(|c| c.name.clone()).collect();
     // Primary-key order, like the grid, so exports don't come out in heap order.
     let order = crate::grid::pk_order(pool.dialect(), &cols);
     let rows = db::fetch_window(
@@ -531,7 +530,7 @@ pub async fn fetch_all_rows(
         0,
     )
     .await?;
-    Ok((names, crate::sql::rows_to_vec(rows)))
+    Ok((cols, crate::sql::rows_to_vec(rows)))
 }
 
 #[cfg(test)]

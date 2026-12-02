@@ -4,7 +4,8 @@
 
 use serde_json::Value;
 
-use crate::db::quote_ident;
+use crate::db::{GridColumnMeta, quote_ident};
+use crate::engine::Dialect;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyFormat {
@@ -45,6 +46,79 @@ pub struct Target<'a> {
     /// Column indexes of the primary key (UPDATE's WHERE). Empty = match
     /// on every column (`IS NOT DISTINCT FROM`).
     pub key: &'a [usize],
+    /// How each column's values are written (by column index). Missing =
+    /// [`Literal::Plain`].
+    pub literals: &'a [Literal],
+}
+
+impl Target<'_> {
+    /// SQL literal of column `i`'s value.
+    pub fn literal(&self, i: usize, v: &Value) -> String {
+        self.literals.get(i).copied().unwrap_or_default().render(v)
+    }
+}
+
+/// How a column's values are written as SQL literals.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Literal {
+    #[default]
+    Plain,
+    /// Oracle DATE / TIMESTAMP [WITH [LOCAL] TIME ZONE]: a quoted string only
+    /// converts under the session's NLS formats, so write `TIMESTAMP '…'`.
+    OracleTimestamp,
+}
+
+impl Literal {
+    pub fn for_column(dialect: Dialect, column: &GridColumnMeta) -> Self {
+        match (dialect, column.pg_type.as_str()) {
+            (Dialect::Oracle, "timestamp" | "timestamptz") => Literal::OracleTimestamp,
+            _ => Literal::Plain,
+        }
+    }
+
+    pub fn for_columns(dialect: Dialect, columns: &[GridColumnMeta]) -> Vec<Self> {
+        columns
+            .iter()
+            .map(|c| Literal::for_column(dialect, c))
+            .collect()
+    }
+
+    pub fn render(self, v: &Value) -> String {
+        match (self, v) {
+            (Literal::OracleTimestamp, Value::String(s)) if is_date_time(s) => {
+                format!("TIMESTAMP '{}'", spaced_offset(s))
+            }
+            _ => sql_literal(v),
+        }
+    }
+}
+
+const DATE_TIME_SHAPE: &[u8; 19] = b"0000-00-00 00:00:00";
+
+/// `YYYY-MM-DD HH:MI:SS…`, as the drivers read dates back.
+fn is_date_time(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() >= DATE_TIME_SHAPE.len()
+        && DATE_TIME_SHAPE.iter().zip(b).all(|(shape, c)| match shape {
+            b'0' => c.is_ascii_digit(),
+            sep => sep == c,
+        })
+        && b[DATE_TIME_SHAPE.len()..]
+            .iter()
+            .all(|c| c.is_ascii_digit() || b".+-: ".contains(c))
+}
+
+/// Oracle's TIMESTAMP literal wants a space before the zone offset:
+/// `2026-01-01 10:00:00+03:00` → `2026-01-01 10:00:00 +03:00`.
+fn spaced_offset(s: &str) -> String {
+    let time_start = "0000-00-00 ".len();
+    match s[time_start..].find(['+', '-']) {
+        Some(at) if !s[..time_start + at].ends_with(' ') => {
+            let (date_time, offset) = s.split_at(time_start + at);
+            format!("{date_time} {offset}")
+        }
+        _ => s.to_string(),
+    }
 }
 
 /// Display text of a value (NULL → empty; JSON objects compact).
@@ -54,6 +128,11 @@ pub fn plain(v: &Value) -> String {
         Value::String(s) => s.clone(),
         other => other.to_string(),
     }
+}
+
+/// SQL literal of column `i`'s value, typed by the target when there is one.
+pub fn column_literal(target: Option<&Target>, i: usize, v: &Value) -> String {
+    target.map_or_else(|| sql_literal(v), |t| t.literal(i, v))
 }
 
 /// SQL literal of a value.
@@ -147,7 +226,7 @@ pub fn format_rows(
             rows.iter()
                 .map(|row| {
                     let vals = (0..columns.len())
-                        .map(|i| sql_literal(&get(row, i)))
+                        .map(|i| column_literal(target, i, &get(row, i)))
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("INSERT INTO {table} ({cols}) VALUES ({vals});")
@@ -173,7 +252,7 @@ pub fn format_rows(
                             format!(
                                 "{} = {}",
                                 quote_ident(&columns[i]),
-                                sql_literal(&get(row, i))
+                                t.literal(i, &get(row, i))
                             )
                         })
                         .collect::<Vec<_>>()
@@ -186,10 +265,10 @@ pub fn format_rows(
                                 format!(
                                     "{} IS NOT DISTINCT FROM {}",
                                     quote_ident(&columns[i]),
-                                    sql_literal(&v)
+                                    t.literal(i, &v)
                                 )
                             } else {
-                                format!("{} = {}", quote_ident(&columns[i]), sql_literal(&v))
+                                format!("{} = {}", quote_ident(&columns[i]), t.literal(i, &v))
                             }
                         })
                         .collect::<Vec<_>>()
@@ -234,8 +313,24 @@ pub fn format_rows(
 
 #[cfg(test)]
 mod tests {
-    use super::{CopyFormat, Target, format_rows, sql_literal};
+    use super::{CopyFormat, Literal, Target, format_rows, sql_literal};
+    use crate::db::GridColumnMeta;
+    use crate::engine::Dialect;
     use serde_json::json;
+
+    fn column(pg_type: &str) -> GridColumnMeta {
+        GridColumnMeta {
+            name: "c".into(),
+            pg_type: pg_type.into(),
+            sql_type: pg_type.into(),
+            nullable: true,
+            default: None,
+            comment: None,
+            is_pk: false,
+            foreign_key: None,
+            enum_values: Vec::new(),
+        }
+    }
 
     fn data() -> (Vec<String>, Vec<Vec<serde_json::Value>>) {
         (
@@ -251,6 +346,7 @@ mod tests {
             schema: "public",
             table: "people",
             key: &[0],
+            literals: &[],
         };
         assert_eq!(
             format_rows(CopyFormat::Tsv, &cols, &rows, None, true),
@@ -277,5 +373,73 @@ mod tests {
             "| id | name | note |\n| --- | --- | --- |\n| 1 | O'Neil, Jr |  |"
         );
         assert_eq!(sql_literal(&json!(true)), "TRUE");
+    }
+
+    #[test]
+    fn oracle_date_columns_use_timestamp_literals() {
+        let cols = [column("int8"), column("timestamp"), column("timestamptz")];
+        assert_eq!(
+            Literal::for_columns(Dialect::Oracle, &cols),
+            [
+                Literal::Plain,
+                Literal::OracleTimestamp,
+                Literal::OracleTimestamp
+            ]
+        );
+        assert_eq!(
+            Literal::for_columns(Dialect::Postgres, &cols),
+            [Literal::Plain; 3]
+        );
+    }
+
+    #[test]
+    fn oracle_timestamp_literal() {
+        let ts = Literal::OracleTimestamp;
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00")),
+            "TIMESTAMP '2026-01-01 10:00:00'"
+        );
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00.123456")),
+            "TIMESTAMP '2026-01-01 10:00:00.123456'"
+        );
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00.5+03:00")),
+            "TIMESTAMP '2026-01-01 10:00:00.5 +03:00'"
+        );
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00-05:30")),
+            "TIMESTAMP '2026-01-01 10:00:00 -05:30'"
+        );
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00 +03:00")),
+            "TIMESTAMP '2026-01-01 10:00:00 +03:00'"
+        );
+        assert_eq!(ts.render(&json!(null)), "NULL");
+        assert_eq!(ts.render(&json!("not a date")), "'not a date'");
+        assert_eq!(
+            ts.render(&json!("2026-01-01 10:00:00'x")),
+            "'2026-01-01 10:00:00''x'"
+        );
+    }
+
+    #[test]
+    fn oracle_insert_and_update_use_timestamp_literals() {
+        let cols = vec!["id".to_string(), "born".to_string()];
+        let rows = vec![vec![json!(1), json!("1990-01-02 00:00:00")]];
+        let t = Target {
+            schema: "HR",
+            table: "PEOPLE",
+            key: &[0],
+            literals: &[Literal::Plain, Literal::OracleTimestamp],
+        };
+        assert_eq!(
+            format_rows(CopyFormat::Insert, &cols, &rows, Some(&t), false),
+            "INSERT INTO \"HR\".\"PEOPLE\" (\"id\", \"born\") VALUES (1, TIMESTAMP '1990-01-02 00:00:00');"
+        );
+        assert_eq!(
+            format_rows(CopyFormat::Update, &cols, &rows, Some(&t), false),
+            "UPDATE \"HR\".\"PEOPLE\" SET \"born\" = TIMESTAMP '1990-01-02 00:00:00' WHERE \"id\" = 1;"
+        );
     }
 }
