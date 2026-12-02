@@ -1618,6 +1618,25 @@ pub struct Connected {
     pub port: u16,
 }
 
+/// The host and port an SSH tunnel forwards to.
+fn ssh_target(conn: &SavedConnection) -> DbResult<(String, u16)> {
+    if conn.engine != crate::engine::Engine::MongoDb {
+        return Ok((conn.host.clone(), conn.port));
+    }
+    if conn
+        .path
+        .as_deref()
+        .is_some_and(|p| p.starts_with("mongodb+srv://"))
+    {
+        return Err("SSH tunnel can't be used with a mongodb+srv:// URL".into());
+    }
+    let mut seeds = crate::drivers::mongo::seeds(&conn.host, conn.port)?;
+    match seeds.pop() {
+        Some(seed) if seeds.is_empty() => Ok(seed),
+        _ => Err("SSH tunnel supports a single MongoDB host".into()),
+    }
+}
+
 /// Open a profile: SSH tunnel first when configured, then the pool.
 /// `ssh_secret`: SSH password / key passphrase (None → Keychain).
 pub async fn connect(
@@ -1630,7 +1649,7 @@ pub async fn connect(
             let secret = ssh_secret
                 .filter(|s| !s.is_empty())
                 .or_else(|| load_ssh_secret(&conn.name));
-            let (target_host, target_port) = (conn.host.clone(), conn.port);
+            let (target_host, target_port) = ssh_target(&conn)?;
             let tunnel = RUNTIME
                 .handle()
                 .spawn(crate::ssh::open(ssh, secret, target_host, target_port))

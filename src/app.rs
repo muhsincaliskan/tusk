@@ -10,6 +10,7 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::menu::{ContextMenuExt as _, DropdownMenu, PopupMenuItem};
+use gpui_kit::component::popover::Popover;
 use gpui_kit::component::table::{TableEvent, TableState};
 use gpui_kit::component::theme::ActiveTheme as _;
 use gpui_kit::component::{Disableable as _, Icon, Sizable as _, h_resizable, resizable_panel};
@@ -27,6 +28,8 @@ use crate::structure::{self, StructureDelegate};
 
 #[path = "app_agent.rs"]
 mod agent_panel;
+#[path = "app_connpicker.rs"]
+mod conn_picker;
 #[path = "app_conns.rs"]
 mod conns;
 #[path = "app_ddl.rs"]
@@ -281,6 +284,8 @@ pub struct TuskApp {
     row_panel: rowdetail::RowDetailState,
     /// The AI chat panel (right side).
     ai: agent_panel::AiPanel,
+    /// The open connection switcher in the title bar.
+    conn_picker: Option<Entity<conn_picker::ConnPicker>>,
     /// ⌥⌘P sheet: the pending SQL of the active tab.
     preview: Option<Entity<gpui_kit::component::input::EditorState>>,
     /// ⌘. sheet: the server's sessions.
@@ -339,6 +344,12 @@ pub struct TuskApp {
     /// Tab activation history for the ← → buttons.
     nav_back: Vec<usize>,
     nav_fwd: Vec<usize>,
+    /// Set on connect: the next render reopens the SQL tabs kept for this
+    /// `connection/database` (see [`crate::sql_tabs`]).
+    restore_sql_tabs: Option<String>,
+    /// Bumped by every save request; a debounced save runs only if no newer
+    /// one (or an immediate save) came after it.
+    sql_save_gen: u64,
 }
 
 impl TuskApp {
@@ -350,6 +361,12 @@ impl TuskApp {
         cx: &mut Context<Self>,
     ) -> Self {
         Self::watch_console(cx);
+        // Quitting within the save debounce keeps the last keystrokes too.
+        cx.on_app_quit(|this: &mut TuskApp, cx| {
+            this.save_sql_tabs(cx);
+            async {}
+        })
+        .detach();
         Self {
             screen: AppScreen::Connection,
             status_line: "Not connected".to_string(),
@@ -394,6 +411,7 @@ impl TuskApp {
             bottom_drag: None,
             row_panel: Default::default(),
             ai: Default::default(),
+            conn_picker: None,
             preview: None,
             processes: None,
             db_search: None,
@@ -432,6 +450,8 @@ impl TuskApp {
             active_tab: None,
             nav_back: Vec::new(),
             nav_fwd: Vec::new(),
+            restore_sql_tabs: None,
+            sql_save_gen: 0,
         }
     }
 
@@ -529,7 +549,6 @@ impl TuskApp {
                 None => c.endpoint(),
             })
             .unwrap_or_default();
-        let saved = self.form.saved.clone();
         let active = self.active_name.clone();
         // the connection's status color tints its toolbar pill.
         let status: gpui::Hsla = self
@@ -561,41 +580,28 @@ impl TuskApp {
                             .size(px(11.))
                             .text_color(muted),
                     ),
-            )
-            .dropdown_menu_with_anchor(gpui_kit::Anchor::TopRight, move |menu, _, _| {
-                let mut menu = menu;
-                for (ix, conn) in saved.iter().enumerate() {
-                    menu = menu.item(
-                        PopupMenuItem::new(conn.name.clone())
-                            .checked(conn.name == active)
-                            .on_click(move |_, window, cx| {
-                                let view = cx.global::<TuskHandle>().0.clone();
-                                view.update(cx, |this, cx| {
-                                    this.switch_connection_guarded(ix, window, cx)
-                                });
-                            }),
-                    );
-                }
-                menu.separator()
-                    .item(
-                        PopupMenuItem::new("New Connection…").on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(NewConnection), cx);
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Backup Database…").on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(BackupDatabase), cx);
-                        }),
-                    )
-                    .item(
-                        PopupMenuItem::new("Restore Database…").on_click(|_, window, cx| {
-                            window.dispatch_action(Box::new(RestoreDatabase), cx);
-                        }),
-                    )
-                    .separator()
-                    .item(PopupMenuItem::new("Disconnect").on_click(|_, window, cx| {
-                        window.dispatch_action(Box::new(Disconnect), cx);
-                    }))
+            );
+        let open = self.conn_picker.clone();
+        let is_open = open.is_some();
+        let pill = Popover::new("title-conn-pop")
+            .anchor(gpui_kit::Anchor::TopRight)
+            .open(is_open)
+            .on_open_change(move |open, window, cx| {
+                let open = *open;
+                let view = cx.global::<TuskHandle>().0.clone();
+                view.update(cx, |app, cx| {
+                    if open {
+                        app.open_conn_picker(window, cx);
+                    } else {
+                        app.conn_picker = None;
+                        cx.notify();
+                    }
+                });
+            })
+            .trigger(pill)
+            .content(move |_, _, _| match &open {
+                Some(p) => p.clone().into_any_element(),
+                None => div().into_any_element(),
             });
 
         TitleBar::new()
@@ -1210,7 +1216,11 @@ impl TuskApp {
         if ix >= self.tabs.len() {
             return;
         }
-        self.tabs.remove(ix);
+        // Closing a SQL tab drops it from the kept ones too (right away, so
+        // a connect that follows can't keep the old list).
+        if matches!(self.tabs.remove(ix), WorkspaceTab::Sql(_)) {
+            self.save_sql_tabs(cx);
+        }
         // A pane showing the closed tab closes the split; others shift down.
         self.split = self.split.and_then(|(l, r)| {
             if l == ix || r == ix {
@@ -1304,6 +1314,70 @@ impl TuskApp {
     }
 
     // ---------- SQL tabs (Phase 7) ----------
+
+    /// Where the open SQL tabs are kept: per `connection/database`.
+    fn sql_tabs_scope(&self) -> Option<String> {
+        let (c, _) = self.active_conn.as_ref()?;
+        Some(crate::sql_tabs::scope(&c.name, &c.database))
+    }
+
+    /// Keep the open SQL tabs (title, text, file) now; cancels a pending
+    /// debounced save.
+    pub(super) fn save_sql_tabs(&mut self, cx: &App) {
+        self.sql_save_gen += 1;
+        // Not yet reopened after a connect: what is open isn't this scope's.
+        if self.restore_sql_tabs.is_some() {
+            return;
+        }
+        let Some(scope) = self.sql_tabs_scope() else {
+            return;
+        };
+        let tabs: Vec<crate::sql_tabs::SavedSqlTab> = self
+            .tabs
+            .iter()
+            .filter_map(|t| match t {
+                WorkspaceTab::Sql(t) => Some(crate::sql_tabs::SavedSqlTab {
+                    title: t.title.clone(),
+                    text: t.editor.read(cx).text().to_string(),
+                    file: t.file.clone(),
+                }),
+                _ => None,
+            })
+            .collect();
+        crate::sql_tabs::save(&scope, &tabs);
+    }
+
+    /// Save the SQL tabs shortly, once typing pauses.
+    pub(super) fn schedule_sql_tabs_save(&mut self, cx: &mut Context<Self>) {
+        self.sql_save_gen += 1;
+        let generation = self.sql_save_gen;
+        cx.spawn(async move |weak, cx: &mut AsyncApp| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(600))
+                .await;
+            let _ = weak.update(cx, |this: &mut TuskApp, cx| {
+                if this.sql_save_gen == generation {
+                    this.save_sql_tabs(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Reopen the SQL tabs kept for `scope` (once per connect; not when
+    /// SQL tabs are already open, e.g. reconnecting to the same database).
+    fn reopen_saved_sql_tabs(&mut self, scope: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if self.tabs.iter().any(|t| matches!(t, WorkspaceTab::Sql(_))) {
+            return;
+        }
+        for saved in crate::sql_tabs::load(scope) {
+            self.open_sql_tab_with(Some(saved.text), window, cx);
+            if let Some(WorkspaceTab::Sql(t)) = self.tabs.last_mut() {
+                t.title = saved.title;
+                t.file = saved.file;
+            }
+        }
+    }
 
     pub fn open_sql_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.open_sql_tab_with(None, window, cx);
@@ -1403,11 +1477,39 @@ impl TuskApp {
                 lsp.completion_menu.max_width = px(460.);
             });
         }
+        // Kept per connection: typing saves the open SQL tabs (debounced).
+        tab.subs.push(cx.subscribe(
+            &editor,
+            |this, _, ev: &gpui_kit::component::input::InputEvent, cx| {
+                if matches!(ev, gpui_kit::component::input::InputEvent::Change) {
+                    this.schedule_sql_tabs_save(cx);
+                }
+            },
+        ));
         self.tabs.push(WorkspaceTab::Sql(tab));
+        self.schedule_sql_tabs_save(cx);
         self.activate_tab(self.tabs.len() - 1, cx);
         editor.read(cx).focus_handle(cx).focus(window, cx);
         if starter {
             editor.update(cx, |e, cx| e.select_all(window, cx));
+        }
+        cx.notify();
+    }
+
+    /// Stop the run in SQL tab `ix`: stop waiting for it (statements not
+    /// yet sent are skipped) and let the driver abandon what is in flight.
+    pub fn stop_sql_in_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(ix) else {
+            return;
+        };
+        if !tab.running {
+            return;
+        }
+        tab.run = None;
+        tab.running = false;
+        tab.output = crate::sql::QueryOutput::cancelled();
+        if let Some(pool) = &self.pool {
+            pool.cancel();
         }
         cx.notify();
     }
@@ -1448,7 +1550,7 @@ impl TuskApp {
             .map(|(c, _)| (c.name.clone(), c.database.clone()))
             .unwrap_or_default();
         let run_schema = self.current_schema.clone();
-        cx.spawn(async move |_weak, cx: &mut AsyncApp| {
+        let run = cx.spawn(async move |_weak, cx: &mut AsyncApp| {
             let t0 = std::time::Instant::now();
             let statements = db::split_statements(&sql);
             // Every statement the user runs lands in History.
@@ -1609,8 +1711,10 @@ impl TuskApp {
                     cx.notify();
                 });
             });
-        })
-        .detach();
+        });
+        if let Some(WorkspaceTab::Sql(tab)) = self.tabs.get_mut(ix) {
+            tab.run = Some(run);
+        }
 
         fn first_line(stmt: &str) -> String {
             let line = stmt.trim().lines().next().unwrap_or_default();
@@ -2067,6 +2171,19 @@ impl TuskApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
+                                    .when(tab.running, |d| {
+                                        d.child(
+                                            Button::new("stop-sql")
+                                                .label("Stop")
+                                                .small()
+                                                .outline()
+                                                .on_click(cx.listener(|this, _, _, cx| {
+                                                    if let Some(ix) = this.active_tab {
+                                                        this.stop_sql_in_tab(ix, cx);
+                                                    }
+                                                })),
+                                        )
+                                    })
                                     .child(
                                         Button::new("run-sql-all")
                                             .label("Run All")
@@ -2313,6 +2430,7 @@ impl TuskApp {
     }
 
     pub fn run_disconnect(this: &mut TuskApp, _w: &mut Window, cx: &mut Context<TuskApp>) {
+        this.save_sql_tabs(cx);
         this.pool = None;
         this.tunnel = None;
         this.lsp = None;
@@ -2353,6 +2471,11 @@ impl TuskApp {
             .as_ref()
             .is_some_and(|(c, _)| c.name == conn.name && c.database == conn.database);
         if !same {
+            // The old connection's SQL tabs, before they are closed (callers
+            // that already closed them saved them first).
+            if !self.tabs.is_empty() {
+                self.save_sql_tabs(cx);
+            }
             self.reset_workspace();
         }
         self.conn_manager = false;
@@ -2397,6 +2520,7 @@ impl TuskApp {
         ));
         self.status_line.clear();
         self.screen = AppScreen::Workspace;
+        self.restore_sql_tabs = self.sql_tabs_scope();
         self.load_sidebar_after_connect(cx);
         cx.notify();
     }
@@ -2436,6 +2560,7 @@ impl TuskApp {
             let _ = weak.update(cx, |this: &mut TuskApp, cx| {
                 match result {
                     Ok(c) => {
+                        this.save_sql_tabs(cx);
                         this.reset_workspace();
                         this.connected_with(c, &conn, &password, cx);
                     }
@@ -3876,6 +4001,9 @@ impl Render for TuskApp {
         {
             self.conn_search
                 .update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        if let Some(scope) = self.restore_sql_tabs.take() {
+            self.reopen_saved_sql_tabs(&scope, window, cx);
         }
         if std::mem::take(&mut self.focus_conn_search) && self.conn_manager {
             let handle = self.conn_search.read(cx).focus_handle(cx);

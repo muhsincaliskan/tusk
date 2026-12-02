@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 use mongodb::bson::{self, Bson, Document, doc, oid::ObjectId};
-use mongodb::options::{ClientOptions, Credential, ServerAddress};
+use mongodb::options::{ClientOptions, ServerAddress};
 use mongodb::{Client, Collection};
 use serde_json::{Value, json};
 
@@ -35,6 +35,70 @@ fn err(e: impl std::fmt::Display) -> String {
     e.to_string()
 }
 
+/// The seed hosts of a form's Host field: comma-separated, each entry
+/// `host`, `host:port` or `[v6]:port`, falling back to the form's port.
+pub fn seeds(hosts: &str, default_port: u16) -> DbResult<Vec<(String, u16)>> {
+    let seeds = hosts
+        .split(',')
+        .map(str::trim)
+        .filter(|h| !h.is_empty())
+        .map(|h| seed(h, default_port))
+        .collect::<DbResult<Vec<_>>>()?;
+    if seeds.is_empty() {
+        return Err("MongoDB host is empty".into());
+    }
+    Ok(seeds)
+}
+
+fn addresses(hosts: &str, default_port: u16) -> DbResult<Vec<ServerAddress>> {
+    Ok(seeds(hosts, default_port)?
+        .into_iter()
+        .map(|(host, port)| ServerAddress::Tcp {
+            host,
+            port: Some(port),
+        })
+        .collect())
+}
+
+fn seed(entry: &str, default_port: u16) -> DbResult<(String, u16)> {
+    let (host, port) = match entry.strip_prefix('[') {
+        Some(v6) => {
+            let (host, rest) = v6.split_once(']').ok_or("unclosed '[' in MongoDB host")?;
+            (host, rest.strip_prefix(':'))
+        }
+        None => match entry.split_once(':') {
+            Some((host, port)) if !port.contains(':') => (host, Some(port)),
+            _ => (entry, None),
+        },
+    };
+    let port = match port {
+        Some(p) => p
+            .parse()
+            .map_err(|_| format!("invalid port in '{entry}'"))?,
+        None => default_port,
+    };
+    Ok((host.to_string(), port))
+}
+
+/// The form's user and password, unless the URL already names a user.
+fn apply_form_credentials(opts: &mut ClientOptions, user: String, password: String) {
+    let has_user = opts
+        .credential
+        .as_ref()
+        .is_some_and(|c| c.username.is_some());
+    if has_user || user.is_empty() {
+        return;
+    }
+    let mut c = opts.credential.take().unwrap_or_default();
+    c.username = Some(user);
+    c.password = Some(password).filter(|p| !p.is_empty());
+    // As in a URL: the database in its path, else admin.
+    let source = opts.default_database.clone();
+    c.source
+        .get_or_insert_with(|| source.unwrap_or_else(|| "admin".into()));
+    opts.credential = Some(c);
+}
+
 pub async fn connect(
     conn: &SavedConnection,
     host: String,
@@ -45,6 +109,7 @@ pub async fn connect(
         .path
         .clone()
         .filter(|p| p.starts_with("mongodb://") || p.starts_with("mongodb+srv://"));
+    let tunneled = conn.ssh.is_some();
     let user = conn.user.clone();
     let db_name = if conn.database.trim().is_empty() {
         "test".to_string()
@@ -53,29 +118,27 @@ pub async fn connect(
     };
     let client = db::run_db(async move {
         let mut opts = match url {
-            Some(u) => ClientOptions::parse(u).await.map_err(err)?,
+            Some(u) => {
+                let srv = u.starts_with("mongodb+srv://");
+                let mut o = ClientOptions::parse(u).await.map_err(err)?;
+                // The URL supplies the options; the hosts come from the form
+                // (editable after import, and the tunnel's local end over SSH).
+                if !srv {
+                    o.hosts = addresses(&host, port)?;
+                }
+                if tunneled || (!srv && o.hosts.len() == 1 && o.repl_set_name.is_none()) {
+                    o.direct_connection.get_or_insert(true);
+                }
+                o
+            }
             None => {
                 let mut o = ClientOptions::default();
-                o.hosts = vec![ServerAddress::Tcp {
-                    host,
-                    port: Some(port),
-                }];
-                o.direct_connection = Some(true);
+                o.hosts = addresses(&host, port)?;
+                o.direct_connection = (o.hosts.len() == 1).then_some(true);
                 o
             }
         };
-        // Credentials in a URL win over the form's.
-        let has_user = opts
-            .credential
-            .as_ref()
-            .is_some_and(|c| c.username.is_some());
-        if !has_user && !user.is_empty() {
-            let mut c = Credential::default();
-            c.username = Some(user);
-            c.password = Some(password).filter(|p| !p.is_empty());
-            c.source = Some("admin".into());
-            opts.credential = Some(c);
-        }
+        apply_form_credentials(&mut opts, user, password);
         opts.app_name = Some("Tusk".into());
         opts.connect_timeout = Some(std::time::Duration::from_secs(10));
         opts.server_selection_timeout = Some(std::time::Duration::from_secs(10));
@@ -1432,6 +1495,7 @@ fn placeholder(t: &str) -> &'static str {
 #[cfg(test)]
 mod tests {
     use mongodb::bson::{Bson, doc};
+    use mongodb::options::{ClientOptions, Credential};
 
     use crate::drivers::live;
     use crate::engine::Engine;
@@ -1464,6 +1528,76 @@ mod tests {
         let c = super::parse_call("db.runCommand({ping: 1})").unwrap();
         assert_eq!((c.collection, c.method.as_str()), (None, "runCommand"));
         assert!(super::parse_call("SELECT 1").is_err());
+    }
+
+    fn seeds(hosts: &str) -> Result<Vec<(String, u16)>, String> {
+        super::seeds(hosts, 27017)
+    }
+
+    fn pair(host: &str, port: u16) -> (String, u16) {
+        (host.to_string(), port)
+    }
+
+    #[test]
+    fn seeds_parse_host_lists() {
+        assert_eq!(seeds("db1").unwrap(), [pair("db1", 27017)]);
+        assert_eq!(seeds("db1:27018").unwrap(), [pair("db1", 27018)]);
+        assert_eq!(
+            seeds(" db1.example.com , db2.example.com:27018,, ").unwrap(),
+            [
+                pair("db1.example.com", 27017),
+                pair("db2.example.com", 27018)
+            ]
+        );
+        assert_eq!(
+            seeds("[::1]:27019,[fe80::1],::2").unwrap(),
+            [
+                pair("::1", 27019),
+                pair("fe80::1", 27017),
+                pair("::2", 27017)
+            ]
+        );
+    }
+
+    #[test]
+    fn seeds_reject_bad_entries() {
+        assert!(seeds("").is_err());
+        assert!(seeds(" , ").is_err());
+        assert!(seeds("db1:abc").is_err());
+        assert!(seeds("db1:99999").is_err());
+        assert!(seeds("[::1").is_err());
+    }
+
+    #[test]
+    fn form_credentials_fill_in_only_without_url_user() {
+        let mut opts = ClientOptions::default();
+        super::apply_form_credentials(&mut opts, "u".into(), "p".into());
+        let c = opts.credential.unwrap();
+        assert_eq!(c.username.as_deref(), Some("u"));
+        assert_eq!(c.password.as_deref(), Some("p"));
+        assert_eq!(c.source.as_deref(), Some("admin"));
+
+        // A URL's database is the default auth source.
+        let mut opts = ClientOptions::default();
+        opts.default_database = Some("app".into());
+        super::apply_form_credentials(&mut opts, "u".into(), "p".into());
+        assert_eq!(opts.credential.unwrap().source.as_deref(), Some("app"));
+
+        let mut opts = ClientOptions::default();
+        let mut c = Credential::default();
+        c.source = Some("other".into());
+        opts.credential = Some(c);
+        super::apply_form_credentials(&mut opts, "u".into(), String::new());
+        let c = opts.credential.unwrap();
+        assert_eq!((c.username.as_deref(), c.password), (Some("u"), None));
+        assert_eq!(c.source.as_deref(), Some("other"));
+
+        let mut opts = ClientOptions::default();
+        let mut c = Credential::default();
+        c.username = Some("url".into());
+        opts.credential = Some(c);
+        super::apply_form_credentials(&mut opts, "u".into(), "p".into());
+        assert_eq!(opts.credential.unwrap().username.as_deref(), Some("url"));
     }
 
     #[test]
