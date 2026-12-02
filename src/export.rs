@@ -17,7 +17,7 @@ use gpui_kit::prelude::FluentBuilder as _;
 use gpui_kit::*;
 use serde_json::Value;
 
-use crate::copy_as::{CopyFormat, Target, format_rows, plain};
+use crate::copy_as::{CopyFormat, Literal, Target, format_rows, plain};
 use crate::db::{WhereClause, quote_ident};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -144,7 +144,7 @@ fn csv_cell(v: &Value, o: &Options) -> String {
 /// picked fields.
 pub fn render(
     opts: &Options,
-    target: Option<(&str, &str)>,
+    target: Option<&Target>,
     create_sql: Option<&str>,
     columns: &[String],
     rows: &[Vec<Value>],
@@ -200,8 +200,8 @@ pub fn render(
         }
         Format::Sql => {
             let mut parts: Vec<String> = Vec::new();
-            if let Some((schema, table)) = target {
-                let q = format!("{}.{}", quote_ident(schema), quote_ident(table));
+            if let Some(t) = target {
+                let q = format!("{}.{}", quote_ident(t.schema), quote_ident(t.table));
                 if opts.sql_drop {
                     parts.push(format!("DROP TABLE IF EXISTS {q};"));
                 }
@@ -212,21 +212,16 @@ pub fn render(
                 }
             }
             if opts.sql_data && !rows.is_empty() {
-                let t = target.map(|(schema, table)| Target {
-                    schema,
-                    table,
-                    key: &[],
-                });
                 if opts.sql_batch <= 1 {
                     parts.push(format_rows(
                         CopyFormat::Insert,
                         columns,
                         rows,
-                        t.as_ref(),
+                        target,
                         false,
                     ));
                 } else {
-                    parts.push(multi_insert(columns, rows, t.as_ref(), opts.sql_batch));
+                    parts.push(multi_insert(columns, rows, target, opts.sql_batch));
                 }
             }
             parts.join("\n\n") + "\n"
@@ -255,7 +250,9 @@ fn multi_insert(
                 .iter()
                 .map(|row| {
                     let v = (0..columns.len())
-                        .map(|i| crate::copy_as::sql_literal(row.get(i).unwrap_or(&Value::Null)))
+                        .map(|i| {
+                            crate::copy_as::column_literal(t, i, row.get(i).unwrap_or(&Value::Null))
+                        })
                         .collect::<Vec<_>>()
                         .join(", ");
                     format!("({v})")
@@ -554,9 +551,15 @@ async fn run_export(
             let pool = pool.ok_or("Not connected.")?;
             let mut total = 0;
             for table in &picked {
-                let (columns, rows) =
+                let (metas, rows) =
                     crate::objects::fetch_all_rows(&pool, &schema, table, filter.clone()).await?;
-                let (columns, rows) = narrow(&columns, rows, &fields);
+                let names: Vec<String> = metas.iter().map(|m| m.name.clone()).collect();
+                let (columns, rows) = narrow(&names, rows, &fields);
+                let picked_metas: Vec<_> = metas
+                    .into_iter()
+                    .filter(|m| columns.contains(&m.name))
+                    .collect();
+                let literals = Literal::for_columns(pool.dialect(), &picked_metas);
                 let create = if opts.format == Format::Sql && opts.sql_create {
                     Some(
                         crate::objects::script(
@@ -572,9 +575,15 @@ async fn run_export(
                 } else {
                     None
                 };
+                let table_target = Target {
+                    schema: &schema,
+                    table,
+                    key: &[],
+                    literals: &literals,
+                };
                 let text = render(
                     &opts,
-                    Some((&schema, table)),
+                    Some(&table_target),
                     create.as_deref(),
                     &columns,
                     &rows,
@@ -1130,7 +1139,7 @@ impl Render for ExportWindow {
 
 #[cfg(test)]
 mod tests {
-    use super::{Format, Options, Quote, render};
+    use super::{Format, Literal, Options, Quote, Target, render};
     use serde_json::json;
 
     #[test]
@@ -1157,7 +1166,13 @@ mod tests {
         o.format = Format::Sql;
         o.sql_create = false;
         o.sql_batch = 100;
-        let sql = render(&o, Some(("public", "t")), None, &cols, &rows);
+        let t = Target {
+            schema: "public",
+            table: "t",
+            key: &[],
+            literals: &[],
+        };
+        let sql = render(&o, Some(&t), None, &cols, &rows);
         assert!(sql.starts_with(
             "INSERT INTO \"public\".\"t\" (\"id\", \"note\", \"price\") VALUES\n    (1, "
         ));
@@ -1178,6 +1193,36 @@ mod tests {
         assert_eq!(
             render(&o, None, None, &cols, &rows),
             r#"[{"id":1,"note":null}]"#
+        );
+    }
+
+    #[test]
+    fn sql_export_writes_oracle_timestamp_literals() {
+        let cols = vec!["id".to_string(), "created".to_string()];
+        let rows = vec![
+            vec![json!(1), json!("2026-01-01 10:00:00")],
+            vec![json!(2), json!(null)],
+        ];
+        let t = Target {
+            schema: "HR",
+            table: "EVENTS",
+            key: &[],
+            literals: &[Literal::Plain, Literal::OracleTimestamp],
+        };
+        let mut o = Options {
+            format: Format::Sql,
+            sql_create: false,
+            ..Options::default()
+        };
+        assert_eq!(
+            render(&o, Some(&t), None, &cols, &rows),
+            "INSERT INTO \"HR\".\"EVENTS\" (\"id\", \"created\") VALUES (1, TIMESTAMP '2026-01-01 10:00:00');\n\
+             INSERT INTO \"HR\".\"EVENTS\" (\"id\", \"created\") VALUES (2, NULL);\n"
+        );
+        o.sql_batch = 10;
+        assert!(
+            render(&o, Some(&t), None, &cols, &rows)
+                .contains("(1, TIMESTAMP '2026-01-01 10:00:00'),\n    (2, NULL);")
         );
     }
 }

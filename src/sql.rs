@@ -454,7 +454,7 @@ fn result_cell_menu(
     window: &mut Window,
     cx: &mut Context<PopupMenu>,
 ) -> PopupMenu {
-    use crate::copy_as::{CopyFormat, Target, format_rows};
+    use crate::copy_as::{CopyFormat, Literal, Target, format_rows};
     let d = entity.read(cx).delegate();
     let editable = d.editable_col(col_ix);
     let col_name = d
@@ -472,10 +472,21 @@ fn result_cell_menu(
                 let row: Vec<Value> = (0..cols.len())
                     .map(|c| d.display_value(row_ix, c).unwrap_or(Value::Null))
                     .collect();
+                let literals: Vec<Literal> = d.source.as_ref().map_or_else(Vec::new, |src| {
+                    src.columns
+                        .iter()
+                        .map(|c| {
+                            c.as_ref().map_or(Literal::Plain, |c| {
+                                Literal::for_column(src.engine.dialect(), c)
+                            })
+                        })
+                        .collect()
+                });
                 let target = d.source.as_ref().map(|src| Target {
                     schema: &src.schema,
                     table: &src.table,
                     key: &src.key,
+                    literals: &literals,
                 });
                 let out = format_rows(fmt, &cols, &[row], target.as_ref(), fmt != CopyFormat::Json);
                 cx.write_to_clipboard(ClipboardItem::new_string(out));
